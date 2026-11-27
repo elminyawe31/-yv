@@ -4,11 +4,14 @@ import { convert, reserveConversionSlot, releaseConversionSlot, validateQuality,
 import { MAX_CONCURRENT } from '@/lib/elminyawe/brand'
 import { clientKey, rateLimit } from '@/lib/elminyawe/rate-limit'
 import { createRecord, ownerKeyFromRequest } from '@/lib/elminyawe/records'
+import { gateConversion, hourlyPerIp, botGateEnabled } from '@/lib/elminyawe/limiter'
 import type { MediaExt } from '@/lib/elminyawe/brand'
 import type { ConversionEvent } from '@/lib/elminyawe/convert'
 
 export const dynamic = 'force-dynamic'
-export const maxDuration = 300
+/* v6: 200s (was 300s) — pairs with the 180s pipeline deadline; a doomed
+ * attempt now costs the account at most ~3 compute-minutes, not 5+. */
+export const maxDuration = 200
 
 function publicBase(req: NextRequest): string {
   const env = process.env.PUBLIC_BASE_URL
@@ -18,15 +21,53 @@ function publicBase(req: NextRequest): string {
   return `${proto}://${host}`
 }
 
+/* ============================================================
+ *  v6 bot gate — cheap same-origin proof.
+ *  Every real visitor carries the el_owner cookie (set by proxy.ts on
+ *  their first page view) or sends an Origin/Referer of our own host.
+ *  Naive scripts and curl spam answer neither → 403 before any engine,
+ *  solver, or storage work is paid for.
+ * ============================================================ */
+function looksHuman(req: NextRequest): boolean {
+  if (!botGateEnabled()) return true
+  const cookie = req.cookies.get('el_owner')?.value
+  if (cookie && /^[A-Za-z0-9]{6,12}$/.test(cookie)) return true
+  const host = req.headers.get('host')
+  const sameHost = (value: string | null): boolean => {
+    if (!value || !host) return false
+    try {
+      return new URL(value).host === host
+    } catch {
+      return false
+    }
+  }
+  return sameHost(req.headers.get('origin')) || sameHost(req.headers.get('referer'))
+}
+
 export async function POST(req: NextRequest) {
-  /* Abuse protection only (60/hour per IP) — by the owner's design there is
-   * NO storage quota and NO conversion-count limit for users; the single
-   * hard limit is the 80MB per-file cap enforced inside the pipeline. */
-  const limit = rateLimit(clientKey(req), 60, 3_600_000)
+  /* ---- abuse protection: per-IP hourly + GLOBAL daily circuit breaker.
+   *   The single hard limit was the 80MB per-file cap; v6 adds the daily
+   *   cap so a bot swarm can never burn the account allowance again. ---- */
+  const limit = rateLimit(clientKey(req), hourlyPerIp(), 3_600_000)
   if (!limit.ok) {
     return Response.json(
       { ok: false, error: 'طلبات كثيرة من نفس العنوان؛ حاول لاحقًا.', errorEn: 'Too many requests from the same address; try again later.' },
       { status: 429, headers: { 'Retry-After': String(limit.retryAfterSec) } }
+    )
+  }
+
+  if (!looksHuman(req)) {
+    return Response.json(
+      { ok: false, error: 'طلب غير مسموح — افتح الموقع من المتصفح وحاول مرة أخرى.', errorEn: 'Request not allowed — open the site in a browser and try again.' },
+      { status: 403 }
+    )
+  }
+
+  const gate = await gateConversion()
+  if (!gate.ok) {
+    return Response.json(
+      { ok: false, error: 'تم الوصول للحد اليومي للموقع لحماية الخدمة — حاول غدًا.', errorEn: 'The site reached its daily safety cap — try again tomorrow.' },
+      { status: 429, headers: { 'Retry-After': String(gate.retryAfterSec) } }
     )
   }
 
@@ -45,7 +86,8 @@ export async function POST(req: NextRequest) {
   const quality = validateQuality(ext, body?.quality)
   if (!quality) return Response.json({ ok: false, error: 'الجودة غير مدعومة.', errorEn: 'Unsupported quality.' }, { status: 400 })
 
-  /* Optional clip window — validated then forwarded to the pipeline. */
+  /* Optional clip window — validated then forwarded to the pipeline.
+   * NOTE: trimming needs ffmpeg; on serverless it is skipped gracefully. */
   let trim: { start: number; end: number } | undefined
   if (body?.trim && typeof body.trim === 'object') {
     const start = Number(body.trim.start)
@@ -108,7 +150,7 @@ export async function POST(req: NextRequest) {
       try {
         const result = await convert({ video, ext, quality, trim, artist, baseUrl: base, signal: controller.signal, onEvent })
         /* ---- Persist the history record via the unified mode-aware store
-         * (sqlite locally / Catbox records on deployments) with a read-back
+         * (sqlite locally / Blob records on deployments) with a read-back
          * verification retry inside createRecord — conversions must never
          * silently vanish from the log again. ---- */
         try {

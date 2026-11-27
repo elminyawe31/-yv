@@ -1,26 +1,28 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { BRAND, MAX_FILE_MB, MAX_CONCURRENT, CONVERSION_DEADLINE_MS } from '@/lib/elminyawe/brand'
-import { catboxReachable } from '@/lib/elminyawe/catbox'
+import { onlyFilesReachable } from '@/lib/elminyawe/onlyfiles'
 import { getActiveConversions } from '@/lib/elminyawe/convert'
 import { enginesStatus } from '@/lib/elminyawe/providers'
 import { countRecords, storeHealth, storeModeInfo } from '@/lib/elminyawe/records'
+import { hasFfmpeg } from '@/lib/elminyawe/postprocess'
 
 export const dynamic = 'force-dynamic'
 
-/* Edge-cached ~30s: the engine strip polls this every 90s per visitor —
+/* Edge-cached 5min: the engine strip polls this every 90s per visitor —
  * the CDN absorbs the repeats instead of waking the function each time
- * (keeps Fast Origin Transfer and catbox reads near zero on idle polls). */
-const HEALTH_HEADERS = { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60' }
+ * (keeps Fast Origin Transfer and upstream reads near zero on idle polls). */
+const HEALTH_HEADERS = { 'Cache-Control': 'public, s-maxage=300, stale-while-revalidate=600' }
 
 export async function GET(_req: NextRequest) {
-  /* Probe the ACTIVE store (catbox/sqlite/memory) — never a raw Prisma call:
+  /* Probe the ACTIVE store (blob/sqlite/memory) — never a raw Prisma call:
    * on Vercel each route boots its own instance, so the store must be
-   * provisioned (or the Catbox album reached) through the store layer. */
-  const [store, conversions, remoteStorage, engines] = await Promise.all([
+   * reached through the store layer. */
+  const [store, conversions, remoteStorage, engines, ffmpeg] = await Promise.all([
     storeHealth(),
     countRecords().catch(() => 0),
-    catboxReachable(),
+    onlyFilesReachable(),
     enginesStatus(),
+    hasFfmpeg(),
   ])
   const info = storeModeInfo()
   return NextResponse.json(
@@ -35,6 +37,10 @@ export async function GET(_req: NextRequest) {
       maxMB: MAX_FILE_MB,
       activeConversions: getActiveConversions(),
       maxConcurrent: MAX_CONCURRENT,
+      /* v6 capabilities: ffmpeg is absent on serverless — trim and MP4
+       * metadata are unavailable there; MP3 tags use the pure-JS writer. */
+      ffmpeg,
+      trim: ffmpeg,
       /* Public endpoint: engine notes are generic — no internal details. */
       engines: engines.map((e) => ({
         id: e.id,

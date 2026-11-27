@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "src/app/api/convert/route.ts": {
-      "maxDuration": 300
+      "maxDuration": 200
     },
     "src/app/api/info/route.ts": {
       "maxDuration": 60
