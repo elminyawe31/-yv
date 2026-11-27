@@ -27,8 +27,9 @@
  *  v6.1 hardening: the PUT is ADAPTIVE — three wire shapes are tried in
  *  order and the first one the API accepts is remembered per instance,
  *  so a protocol nuance can never take record writes down again. Every
- *  delete is best-effort (never fatal). lastWriteStatus() exposes the
- *  live write health for /api/health.
+ *  delete is best-effort (never fatal). writeStatus() exposes the live
+ *  write health for /api/health, and diagWrite() powers the temporary
+ *  /api/health/probe diagnostic with RAW per-shape results.
  * ============================================================================ */
 
 const BLOB_API = 'https://vercel.com/api/blob'
@@ -226,6 +227,80 @@ export async function writeBlobText(pathname: string, text: string): Promise<voi
   }
   markWrite(false, undefined, lastError)
   throw new Error(`Blob write failed (${order.map((s) => s.name).join(' → ')}): ${lastError.slice(0, 160)}`)
+}
+
+/* ---------------- raw per-shape diagnostic (temporary) ---------------- */
+
+export interface WriteDiag {
+  shape: string
+  ok: boolean
+  status?: number
+  code?: string
+  message?: string
+  ms: number
+}
+
+/**
+ * Try EVERY wire shape against the SAME pathname (later shapes may fail
+ * "exists" once one succeeds — that itself is diagnostic), then probe the
+ * delete endpoint and read back. Returns RAW results for /api/health/probe.
+ */
+export async function diagWrite(
+  pathname: string,
+  text: string
+): Promise<{
+  shapes: WriteDiag[]
+  delete: { status?: number; error?: string }
+  readBack: string | null
+  storeIdLen: number
+  tokenSegs: number
+}> {
+  const storeId = blobStoreId()
+  const shapes: WriteDiag[] = []
+  for (const shape of putShapes) {
+    const t0 = Date.now()
+    try {
+      const res = await shape.run(storeId, pathname, text)
+      const j = res.ok ? null : ((await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null)
+      await res.body?.cancel().catch(() => {})
+      shapes.push({
+        shape: shape.name,
+        ok: res.ok,
+        status: res.status,
+        ...(j?.error?.code ? { code: j.error.code } : {}),
+        ...(j?.error?.message ? { message: String(j.error.message).slice(0, 160) } : {}),
+        ms: Date.now() - t0,
+      })
+    } catch (err) {
+      shapes.push({ shape: shape.name, ok: false, message: String((err as Error).message || err).slice(0, 160), ms: Date.now() - t0 })
+    }
+  }
+  const del: { status?: number; error?: string } = {}
+  try {
+    const res = await fetch(`${BLOB_API}/delete`, {
+      method: 'POST',
+      headers: { ...authHeaders(storeId), 'content-type': 'application/json' },
+      body: JSON.stringify({ urls: [pathname] }),
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+    })
+    del.status = res.status
+    await res.body?.cancel().catch(() => {})
+  } catch (err) {
+    del.error = String((err as Error).message || err).slice(0, 120)
+  }
+  let readBack: string | null = null
+  try {
+    readBack = await readBlobText(pathname)
+  } catch (err) {
+    readBack = 'READ-ERR: ' + String((err as Error).message || err).slice(0, 120)
+  }
+  return {
+    shapes,
+    delete: del,
+    readBack,
+    storeIdLen: storeId.length,
+    tokenSegs: (process.env.BLOB_READ_WRITE_TOKEN || '').split('_').length,
+  }
 }
 
 /* ---------------- records document helpers (fixed pathname) ---------------- */
