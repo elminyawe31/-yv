@@ -79,7 +79,7 @@ export function storeMode(): StoreMode {
 export function storeModeLabel(mode: StoreMode): { ar: string; en: string } {
   switch (mode) {
     case 'blob':
-      return { ar: 'تخزين Blob دائم — السجلات والإعدادات + وسائط OnlyFiles', en: 'Durable Blob storage — records & settings + OnlyFiles media' }
+      return { ar: 'مساحة تخزين ELMINYAWE السحابية', en: 'ELMINYAWE Cloud Storage' }
     case 'sqlite':
       return { ar: 'تخزين محلي دائم', en: 'Durable local storage' }
     default:
