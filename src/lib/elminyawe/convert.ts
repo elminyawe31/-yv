@@ -3,7 +3,7 @@ import path from 'node:path'
 import { saveMedia, brandedPathForKey } from './storage'
 import { BRAND, CONVERSION_DEADLINE_MS, HOBBY_TIMEOUT_MESSAGE, MAX_FILE_MB, QUALITY_CHOICES, type MediaExt } from './brand'
 import { providerChain, makeWorkDir, cleanupWorkDir } from './providers'
-import { applyTrim, embedId3Smart, embedMp4Tags, downloadCover, type TrimRange } from './postprocess'
+import { applyTrim, compressToFit, embedId3Smart, embedMp4Tags, downloadCover, type TrimRange } from './postprocess'
 import type { ParsedVideo } from './youtube'
 import type { DownloadProvider } from './providers'
 
@@ -281,6 +281,16 @@ export async function convert(params: ConvertParams): Promise<ConversionResult> 
           en: 'Trimming failed — the full file will be delivered instead.',
         })
       }
+    }
+
+    /* ---- Oversized output → re-encode to fit (ffmpeg bundled on Vercel;
+     * clear error when ffmpeg is genuinely unavailable). Engine 1 no longer
+     * hard-fails on big renditions. ---- */
+    if (fs.statSync(file).size > MAX_FILE_BYTES) {
+      remainingTime(deadlineAt, signal)
+      emit({ stage: 'convert', message: 'الملف أكبر من الحد — إعادة ضغط ليناسب الحد الأقصى...', en: 'File exceeds the cap — re-encoding to fit...' })
+      file = await compressToFit({ file, ext, maxBytes: MAX_FILE_BYTES, workDir, signal, deadlineAt })
+      emit({ stage: 'convert', message: 'اكتملت إعادة الضغط بنجاح.', en: 'Re-encode finished.' })
     }
 
     /* ---- MP3: embed ID3 title/artist + YouTube cover art (ffmpeg when
