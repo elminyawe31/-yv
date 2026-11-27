@@ -6,30 +6,29 @@
  *  Blob is ALREADY wired to this project — the BLOB_* env vars survive
  *  from the v5.2 era, zero new accounts, zero new tokens.
  *
+ *  ⚠ PRIVATE STORE (v6.1 root-cause fix): this project's Blob store is
+ *  configured PRIVATE — the API rejects `x-vercel-blob-access: public`
+ *  with 400 "Cannot use public access on a private store", and public
+ *  (unauthenticated) GETs answer 403. Every read therefore carries the
+ *  Bearer token and every write advertises `private` access, exactly as
+ *  @vercel/blob's get()/put() do for private stores. No user-facing URL
+ *  ever needs public blob access — all reads come from our own functions.
+ *
  *  PROTOCOL — mirrors @vercel/blob 1.x (no SDK dependency, so bun.lock
  *  stays untouched). Verified against vercel/storage source:
- *    storeId  = BLOB_READ_WRITE_TOKEN.split('_')[3]   (helpers.ts
- *               parseStoreIdFromReadWriteToken), falling back to
- *               BLOB_STORE_ID with a stripped `store_` prefix.
+ *    storeId  = BLOB_READ_WRITE_TOKEN.split('_')[3]   (helpers.ts),
+ *               falling back to BLOB_STORE_ID minus the `store_` prefix.
  *    write    PUT https://vercel.com/api/blob/?pathname=<p>  (put.ts)
- *             headers: authorization Bearer <rw-token>,
- *             x-vercel-blob-store-id, x-api-version: 13,
- *             x-vercel-blob-access: public, x-content-type, …
+ *             headers: authorization Bearer, x-vercel-blob-store-id,
+ *             x-api-version: 13, x-vercel-blob-access: private, …
  *    delete   POST https://vercel.com/api/blob/delete   (del.ts)
- *             headers: content-type: application/json + auth
- *             body: { "urls": ["<pathname>"] }
- *             ⚠ v6.1 FIX: the previous draft used DELETE /?url=… which
- *             the API rejects (405/400) — that one call silently broke
- *             EVERY records write while the fail-open limiter masked it.
- *    read     GET https://<storeId>.public.blob.vercel-storage.com/<p>
- *             (public, no auth; a MISSING object answers 403/404)
+ *             body: { "urls": ["<pathname>"] } — best-effort, never fatal.
+ *    read     GET https://<id>.public.blob.vercel-storage.com/<p>
+ *             + authorization Bearer  (get.ts private path; 404 = missing)
  *
- *  v6.1 hardening: the PUT is ADAPTIVE — three wire shapes are tried in
- *  order and the first one the API accepts is remembered per instance,
- *  so a protocol nuance can never take record writes down again. Every
- *  delete is best-effort (never fatal). writeStatus() exposes the live
- *  write health for /api/health, and diagWrite() powers the temporary
- *  /api/health/probe diagnostic with RAW per-shape results.
+ *  Hardening: the PUT is ADAPTIVE — three wire shapes tried in order and
+ *  the first accepted shape is remembered per instance. writeStatus()
+ *  exposes live write health; diagWrite() powers /api/health/probe.
  * ============================================================================ */
 
 const BLOB_API = 'https://vercel.com/api/blob'
@@ -66,23 +65,24 @@ function blobObjectUrl(pathname: string): string {
   return `https://${id}.public.blob.vercel-storage.com/${pathname}`
 }
 
-/** Read any blob object as text; null = object missing (fresh/bootstrap state). */
+/** Read any blob object as text (PRIVATE store — Bearer auth required).
+ * null = object missing (fresh/bootstrap state). Throws on auth/network. */
 export async function readBlobText(pathname: string): Promise<string | null> {
   if (!blobConfigured()) throw new Error('BLOB_READ_WRITE_TOKEN غير مضبوط.')
   const res = await fetch(blobObjectUrl(pathname), {
+    headers: { authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
     cache: 'no-store',
     signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   })
-  if (res.status === 403 || res.status === 404) return null
-  if (!res.ok) throw new Error(`Blob read HTTP ${res.status}`)
+  if (res.status === 404) return null
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`Blob read HTTP ${res.status}`)
+  }
   return res.text()
 }
 
-/**
- * Best-effort delete — mirrors the SDK (POST /delete with a JSON urls
- * body) and NEVER throws: a missing object or an API hiccup must not
- * block the fresh PUT that follows.
- */
+/** Best-effort delete — mirrors the SDK (POST /delete) and NEVER throws. */
 async function deleteBlobObject(pathname: string): Promise<void> {
   try {
     const res = await fetch(`${BLOB_API}/delete`, {
@@ -94,7 +94,7 @@ async function deleteBlobObject(pathname: string): Promise<void> {
       body: JSON.stringify({ urls: [pathname] }),
       signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
     })
-    if (!res.ok && res.status !== 404 && res.status !== 403) {
+    if (!res.ok && res.status !== 404) {
       console.warn(`[docstore] delete HTTP ${res.status} (ignored — best effort)`)
     }
     await res.body?.cancel().catch(() => {})
@@ -103,7 +103,7 @@ async function deleteBlobObject(pathname: string): Promise<void> {
   }
 }
 
-/* ---------------- adaptive PUT (three wire shapes) ---------------- */
+/* ---------------- adaptive PUT (three wire shapes, PRIVATE access) ---------------- */
 
 interface PutShape {
   name: string
@@ -120,7 +120,7 @@ const putShapes: PutShape[] = [
         method: 'PUT',
         headers: {
           ...authHeaders(storeId),
-          'x-vercel-blob-access': 'public',
+          'x-vercel-blob-access': 'private',
           'x-add-random-suffix': '0',
           'x-allow-overwrite': '1',
           'x-content-type': 'application/json',
@@ -138,7 +138,7 @@ const putShapes: PutShape[] = [
         method: 'PUT',
         headers: {
           ...authHeaders(storeId),
-          'x-vercel-blob-access': 'public',
+          'x-vercel-blob-access': 'private',
           'x-content-type': 'application/json',
         },
         body: text,
@@ -155,7 +155,7 @@ const putShapes: PutShape[] = [
         headers: {
           authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
           'x-vercel-blob-store-id': storeId,
-          'x-vercel-blob-access': 'public',
+          'x-vercel-blob-access': 'private',
           'x-add-random-suffix': '0',
           'x-allow-overwrite': '1',
           'x-content-type': 'application/json',
