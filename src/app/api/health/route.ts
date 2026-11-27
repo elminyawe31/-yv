@@ -5,6 +5,7 @@ import { getActiveConversions } from '@/lib/elminyawe/convert'
 import { enginesStatus } from '@/lib/elminyawe/providers'
 import { countRecords, storeHealth, storeModeInfo } from '@/lib/elminyawe/records'
 import { hasFfmpeg } from '@/lib/elminyawe/postprocess'
+import { writeStatus } from '@/lib/elminyawe/docstore'
 
 export const dynamic = 'force-dynamic'
 
@@ -25,12 +26,18 @@ export async function GET(_req: NextRequest) {
     hasFfmpeg(),
   ])
   const info = storeModeInfo()
+  const writes = writeStatus()
   return NextResponse.json(
     {
       ok: true,
       brand: BRAND,
       storage: remoteStorage ? 'remote' : 'local',
-      store: { mode: info.mode, persistent: info.persistent },
+      store: {
+        mode: info.mode,
+        persistent: info.persistent,
+        /* Live write health (null = no write attempted yet on this instance). */
+        write: writes.attempted ? { ok: writes.ok, shape: writes.shape, error: writes.error } : null,
+      },
       db: store.ok,
       totalConversions: conversions,
       conversionSeconds: Math.floor(CONVERSION_DEADLINE_MS / 1000),
