@@ -49,8 +49,10 @@ function redirectTo(url: string): Response {
     status: 307,
     headers: {
       Location: url,
-      // dl tokens outlive the cache window; keep it conservative anyway.
-      'Cache-Control': 'public, max-age=60, s-maxage=120, stale-while-revalidate=600',
+      // no-store: the player page and the 307 share one URL — Vercel's CDN
+      // ignores Vary, so a cached player would starve players of the 307
+      // (and vice versa). One function invocation per request, zero bytes.
+      'Cache-Control': 'no-store',
     },
   })
 }
@@ -147,7 +149,7 @@ async function handle(req: NextRequest, fileParam: string) {
       return new Response(playerHtml(file.ext, dlUrl, brandedName), {
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+          'Cache-Control': 'no-store',
         },
       })
     }
