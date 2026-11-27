@@ -1,9 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { run } from './runner'
-import ffmpegInstaller from '@ffmpeg-installer/ffmpeg'
-import ffprobeInstaller from '@ffprobe-installer/ffprobe'
-import { BRAND, resolveFfmpeg, type MediaExt } from './brand'
+import { resolveFfmpeg, BRAND, type MediaExt } from './brand'
 
 /* ============================================================
  *  Post-processing: clip trimming + ID3 metadata embedding
@@ -52,27 +50,40 @@ function fileSize(file: string): number {
 
 const g = globalThis as unknown as { __elminyaweFfmpeg?: Promise<boolean> }
 
-/** ffmpeg binary — bundled via @ffmpeg-installer (no postinstall, bun-safe); PATH fallback. */
+/* ffmpeg/ffprobe binaries ship inside node_modules via the
+ * @ffmpeg-installer / @ffprobe-installer platform packages (no postinstall
+ * scripts, so bun stays happy). They are NOT imported here — Turbopack
+ * cannot statically resolve the dynamic requires inside those installers.
+ * Instead the binaries are located on disk and shipped through
+ * next.config outputFileTracingIncludes. PATH ffmpeg is the fallback. */
+function resolveBundledBinary(scope: 'ffmpeg-installer' | 'ffprobe-installer', bin: string): string | null {
+  const name = process.platform === 'win32' ? `${bin}.exe` : bin
+  const plats = process.platform === 'win32' ? ['win32-x64'] : ['linux-x64', 'darwin-x64', 'darwin-arm64']
+  const roots = [
+    process.cwd(),
+    path.join(process.cwd(), 'node_modules', `@${scope}`),
+  ]
+  for (const root of roots) {
+    for (const plat of plats) {
+      const candidate = path.join(root, 'node_modules', `@${scope}`, plat, name)
+      try {
+        if (fs.existsSync(candidate)) return candidate
+      } catch {
+        /* not there */
+      }
+    }
+  }
+  return null
+}
+
 function resolveFfmpegPath(): string {
   if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH
-  try {
-    if (ffmpegInstaller?.path && fs.existsSync(ffmpegInstaller.path)) return ffmpegInstaller.path
-  } catch {
-    /* installer package unavailable (dev without install) */
-  }
-  return resolveFfmpeg()
+  return resolveBundledBinary('ffmpeg-installer', 'ffmpeg') ?? resolveFfmpeg()
 }
 
-/** ffprobe binary — bundled via @ffprobe-installer. */
 function resolveFfprobePath(): string {
-  try {
-    if (ffprobeInstaller?.path && fs.existsSync(ffprobeInstaller.path)) return ffprobeInstaller.path
-  } catch {
-    /* unavailable */
-  }
-  return 'ffprobe'
+  return resolveBundledBinary('ffprobe-installer', 'ffprobe') ?? 'ffprobe'
 }
-
 /** One-shot probe: is a real ffmpeg binary available on this runtime? */
 export function hasFfmpeg(): Promise<boolean> {
   g.__elminyaweFfmpeg ??= (async () => {
