@@ -10,14 +10,14 @@ function positiveInt(value: string | undefined, fallback: number, upper: number)
 export const MAX_FILE_MB = positiveInt(process.env.MAX_FILE_MB, 80, 200)
 export const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 export const MAX_CONCURRENT = positiveInt(process.env.MAX_CONCURRENT_CONVERSIONS, 1, 3)
-export const CONVERSION_DEADLINE_MS = positiveInt(process.env.CONVERSION_DEADLINE_MS, 255_000, 270_000)
+/* v6: 180s deadline (was 255s) — shorter doomed attempts cost the account
+ * less compute on the Hobby plan, while healthy conversions finish well
+ * inside the budget. */
+export const CONVERSION_DEADLINE_MS = positiveInt(process.env.CONVERSION_DEADLINE_MS, 180_000, 200_000)
 export const HOBBY_TIMEOUT_MESSAGE =
   'انتهت مهلة التحويل. جرّب مقطعًا أقصر أو جودة أقل.'
 
-/** The owner explicitly chose to publish this Catbox userhash in the original source. */
-export const CATBOX_USERHASH = process.env.CATBOX_USERHASH || '2bb89d603e68f00eb2dc956b5'
-
-/** Local media fallback directory (used when Catbox is unreachable).
+/** Local media fallback directory (used when cloud storage is unreachable).
  *  On Vercel only /tmp is writable, so local mirrors live there. */
 export const MEDIA_DIR =
   process.env.MEDIA_DIR ||

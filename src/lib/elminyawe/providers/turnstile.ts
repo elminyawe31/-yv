@@ -6,14 +6,15 @@ import { getSetting } from '../records'
  *
  *  Solver URL resolution (first match wins):
  *    1. Runtime override saved from the hidden admin panel
- *       (durable setting "solver_url" — Catbox records on serverless,
+ *       (durable setting "solver_url" — Blob records on serverless,
  *        SQLite locally — lets the owner swap a dead/expired solver
  *        service instantly, no redeploy, and it SURVIVES restarts)
  *    2. ELMINYAWE_SOLVER_URL env var ("off"/"disabled" disables it)
  *    3. Built-in default owner service
- *              https://turn-production-779f.up.railway.app
- *            (verified live: solved the clickapi.net challenge in ~4s,
- *             ELMINYAWE Solver v3.4.0 — replaces the dead 7f89 instance)
+ *              https://turn-production-cccc3632.up.railway.app
+ *            (verified live 2026-11-28: solved the clickapi.net
+ *             challenge in ~19s, ELMINYAWE Solver v3.4.0 — replaces
+ *             the dead 779f instance that caused the outage)
  *
  *  ANY solver that follows the same contract works out of the box:
  *    GET {base}/solve?url=<page>&sitekey=<key> → { result: { token } }
@@ -22,13 +23,18 @@ import { getSetting } from '../records'
  *  — solverCandidates() below derives the right endpoint shapes and
  *  solveInternal() probes them and reports which one answered.
  *
+ *  v6 — FAST-FAIL: solverAlive() probes the service with a 2.5s budget
+ *  and a 10-minute cache. A dead/hanging solver is skipped in
+ *  microseconds (failover to engine 2) instead of burning 110 seconds
+ *  of Hobby compute per doomed attempt — the #1 quota killer of v5.x.
+ *
  *  Legacy fallbacks (only when 1-3 are all unavailable):
  *    TURNSTILE_TOKEN → manually supplied token (testing only)
  *    CAPSOLVER_API_KEY → capsolver.com (AntiTurnstileTaskProxyLess)
  *    TWO_CAPTCHA_API_KEY / CAPTCHA_2CAPTCHA_API_KEY → 2captcha.com
  * ============================================================ */
 
-export const DEFAULT_SOLVER_URL = 'https://turn-production-779f.up.railway.app'
+export const DEFAULT_SOLVER_URL = 'https://turn-production-cccc3632.up.railway.app'
 
 /** Known challenge parameters for the engine-1 widget (clickapi.net). */
 export const TURNSTILE_SITE_KEY = '0x4AAAAAAB7R_--firW0k1YT'
@@ -89,6 +95,43 @@ export async function getSolverConfig(): Promise<SolverConfig> {
   return cfg
 }
 
+/* ---------------- fast availability probe (v6) ---------------- */
+
+interface AliveCache {
+  url: string
+  ok: boolean
+  at: number
+}
+const g = globalThis as unknown as { __elminyaweSolverAlive?: AliveCache }
+const ALIVE_TTL_OK_MS = 10 * 60_000
+const ALIVE_TTL_FAIL_MS = 2 * 60_000
+
+/**
+ * 2.5s-budget reachability probe with a cache. Engine 1 calls this
+ * BEFORE attempting a real solve: a dead or hanging solver now costs
+ * microseconds instead of the old 110-second hang per conversion.
+ */
+export async function solverAlive(url: string, timeoutMs = 2_500): Promise<boolean> {
+  if (!url) return false
+  const cached = g.__elminyaweSolverAlive
+  if (cached && cached.url === url && Date.now() - cached.at < (cached.ok ? ALIVE_TTL_OK_MS : ALIVE_TTL_FAIL_MS)) {
+    return cached.ok
+  }
+  let ok = false
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    ok = res.status < 500 && res.status !== 404
+    await res.body?.cancel().catch(() => {})
+  } catch {
+    ok = false
+  }
+  g.__elminyaweSolverAlive = { url, ok, at: Date.now() }
+  return ok
+}
+
 export interface TurnstileSolverInfo {
   service: 'elminyawe' | 'capsolver' | '2captcha' | 'manual' | 'none'
   hasKey: boolean
@@ -113,7 +156,13 @@ function sleep(ms: number): Promise<void> {
 /** Solve a Turnstile challenge and return the `cf-turnstile-response` token. */
 export async function solveTurnstile(siteKey: string, pageUrl: string, timeoutMs = 120_000): Promise<string> {
   const cfg = await getSolverConfig()
-  if (cfg.url) return solveViaElminyawe(cfg.url, siteKey, pageUrl, timeoutMs)
+  if (cfg.url) {
+    /* Fast-fail gate: a dead solver must never burn the solve budget. */
+    if (!(await solverAlive(cfg.url))) {
+      throw new Error(`ELMINYAWE Solver غير مستجيب (${cfg.url.replace(/^https?:\/\//i, '').slice(0, 48)})`)
+    }
+    return solveViaElminyawe(cfg.url, siteKey, pageUrl, timeoutMs)
+  }
 
   const manual = process.env.TURNSTILE_TOKEN
   if (manual) return manual
@@ -204,7 +253,7 @@ function extractToken(data: unknown): unknown {
  * GET {solver-endpoint}?url=<page>&sitekey=<key>
  * → { status:'ok', result:{token}, solution:{token}, cf_tokens:{…} } (+ clones)
  * Tries every endpoint shape. Each shape gets several attempts with
- * ADAPTIVE waits: PaaS-hosted solvers (deplexo free tier etc.) sleep
+ * ADAPTIVE waits: PaaS-hosted solvers (Railway free tier etc.) sleep
  * and answer 503/HTML while booting — a longer poke interval gives
  * them time to wake instead of failing after a single try.
  */
