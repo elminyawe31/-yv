@@ -1,7 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  /* ffmpeg-static-style installer packages have no postinstall scripts, but
-   * the lockfile gains new entries — allow bun to resolve them at build time. */
   "installCommand": "bun install --no-frozen-lockfile",
   "functions": {
     "src/app/api/convert/route.ts": {
