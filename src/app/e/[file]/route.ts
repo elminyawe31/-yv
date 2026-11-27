@@ -55,6 +55,18 @@ function redirectTo(url: string): Response {
   })
 }
 
+/* Tiny dark/gold player page for direct browser navigation: OnlyFiles serves
+ * its /dl/ links with Content-Disposition: attachment, so navigating straight
+ * to a 307 target downloads instead of playing. Media ELEMENTS ignore that
+ * disposition, so this page pulls the bytes straight from storage — ~1KB of
+ * compute per open, CDN-cacheable, zero media bytes through Vercel. */
+function playerHtml(ext: string, src: string, name: string): string {
+  const media = ext === 'mp3'
+    ? `<audio controls autoplay src="${src}"></audio>`
+    : `<video controls autoplay src="${src}"></video>`
+  return `<!doctype html><html lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${name} — ELMINYAWE</title><style>:root{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0b0d;color:#e8d9a0;font:14px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif}main{width:min(680px,92vw);text-align:center;padding:2rem 0}h1{font-size:1.05rem;letter-spacing:.18em;margin:0 0 1.2rem;color:#f0e2b6}audio,video{width:100%;border-radius:14px;outline:none}.row{margin-top:1.1rem;display:flex;gap:.6rem;justify-content:center}a{color:#0b0b0d;background:#e8c766;padding:.55rem 1.1rem;border-radius:10px;text-decoration:none;font-weight:600}a.ghost{background:transparent;color:#e8d9a0;border:1px solid #ffffff22}</style></head><body><main><h1>ELMINYAWE MEDIA STUDIO</h1>${media}<div class="row"><a href="${src}">تحميل</a><a class="ghost" href="/">الاستوديو</a></div></main></body></html>`
+}
+
 function parseRange(header: string | null, size: number): { start: number; end: number } | null {
   if (!header) return null
   const m = header.match(/^bytes=(\d+)-(\d*)$/)
@@ -128,6 +140,16 @@ async function handle(req: NextRequest, fileParam: string) {
     } catch (err) {
       console.warn('[playback] resolve failed:', String((err as Error).message || err).slice(0, 140), '| key:', file.id)
       return new Response('Media unavailable — أعد المحاولة بعد لحظات', { status: 502 })
+    }
+    /* Browser navigation (Accept: text/html) → player page, not a download. */
+    const accept = req.headers.get('accept') || ''
+    if (!download && !forceProxy && accept.includes('text/html')) {
+      return new Response(playerHtml(file.ext, dlUrl, brandedName), {
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+        },
+      })
     }
     if (!forceProxy && !(download && !directDownloadsEnabled())) {
       return redirectTo(dlUrl)

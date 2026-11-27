@@ -27,7 +27,9 @@ const INIT_ENDPOINT = 'https://gamma.gammacloud.net/api/v1/init'
  *  an outdated key is what produces the gateway 403). The durable store keeps
  *  the latest discovered key so every serverless instance self-heals. */
 const KEY_SITE = 'https://ytmp3.gl/'
-const DEFAULT_API_KEY = 'ytmp3_56d0fa62077459814d63f81ab191e8e76118d6f032edf6b23fec69e14aedb8be'
+/* 2026-11-27: rotated key now ships obfuscated in the homepage inline script
+ * (decodeKey('…') = base64 of the reversed string) — verified live. */
+const DEFAULT_API_KEY = 'ytmp3_6ef65ed9e4361dc8865b690eea2ca4623b7fdaa9759db3b904e8fc6d0b62e31a'
 const API_KEY_PATTERN = /ytmp3_[a-f0-9]{16,}/i
 const REFERER = 'https://ytmp3.gl/'
 const UA =
@@ -143,7 +145,19 @@ async function refreshApiKey(): Promise<boolean> {
     })
     if (!res.ok) return false
     const html = await res.text()
-    const fresh = html.match(API_KEY_PATTERN)?.[0]
+    /* v6.3: the key ships obfuscated inline — decodeKey('…') = base64 of the
+     * reversed string. Plain-pattern keys remain supported as a fallback. */
+    let fresh: string | undefined
+    const obfuscated = html.match(/decodeKey\('([A-Za-z0-9+/=]+)'\)/)?.[1]
+    if (obfuscated) {
+      try {
+        const decoded = Buffer.from(obfuscated.split('').reverse().join(''), 'base64').toString('utf8')
+        fresh = decoded.match(API_KEY_PATTERN)?.[0]
+      } catch {
+        /* malformed blob — fall through to the plain pattern */
+      }
+    }
+    fresh ??= html.match(API_KEY_PATTERN)?.[0]
     if (!fresh) return false
     const current = cachedApiKey || DEFAULT_API_KEY
     if (fresh === current) return false /* key is fine — the 403 is real load */

@@ -23,6 +23,8 @@ import type { ConvertContext, DownloadProvider, ProviderFile, VideoInfoResult } 
  * ============================================================ */
 
 const API_BASE = process.env.CDNFRAME_API_BASE || 'https://api.cdnframe.com'
+/* Download ceiling BEFORE the pipeline compresses to fit (ffmpeg). */
+const DOWNLOAD_CEILING_BYTES = 280 * 1024 * 1024
 export { TURNSTILE_SITE_KEY, TURNSTILE_PAGE_URL }
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -173,8 +175,11 @@ async function streamToFile(
       const { done, value } = await reader.read()
       if (done) break
       received += value.byteLength
-      if (received > MAX_FILE_BYTES) {
-        throw new Error(`تجاوز الملف الحد الأقصى (${Math.floor(MAX_FILE_BYTES / 1048576)}MB).`)
+      /* Oversized renditions are NOT fatal anymore — convert() re-encodes
+       * them via compressToFit (ffmpeg ships bundled). This ceiling only
+       * guards against runaway responses. */
+      if (received > DOWNLOAD_CEILING_BYTES) {
+        throw new Error(`تجاوز الملف سقف التنزيل (${Math.floor(DOWNLOAD_CEILING_BYTES / 1048576)}MB).`)
       }
       if (!out.write(value)) {
         await waitDrain()
