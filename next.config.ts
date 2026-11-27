@@ -57,6 +57,14 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  /* Ship the bundled ffmpeg/ffprobe platform binaries inside the serverless
+   * functions that post-process media. Output file tracing only follows
+   * static requires — the installer packages resolve their binaries
+   * dynamically, so they must be included explicitly. */
+  outputFileTracingIncludes: {
+    '/api/convert': ['./node_modules/@ffmpeg-installer/**', './node_modules/@ffprobe-installer/**'],
+    '/api/health': ['./node_modules/@ffmpeg-installer/**', './node_modules/@ffprobe-installer/**'],
+  },
   /* No standalone output — keeps the repo portable: `next start` works
    * locally and Vercel uses its own serverless runtime anyway. */
   poweredByHeader: false,

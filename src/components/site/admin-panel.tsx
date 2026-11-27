@@ -38,7 +38,7 @@ interface SolverSnapshot {
   default: string
   vercel: boolean
   /** Active durable-store mode (v3.4). */
-  store?: "catbox" | "sqlite" | "memory"
+  store?: "blob" | "catbox" | "sqlite" | "memory"
   durable?: boolean
 }
 
@@ -58,7 +58,7 @@ interface TestResult {
 
 interface StorageTestResult {
   ok: boolean
-  target?: "catbox"
+  target?: "blob"
   userhashPresent?: boolean
   totalMs?: number
   media?: {
@@ -67,7 +67,7 @@ interface StorageTestResult {
   }
   records?: {
     ok: boolean
-    mode?: "catbox" | "sqlite" | "memory"
+    mode?: "blob" | "catbox" | "sqlite" | "memory"
     storeDomain?: string
     totalRecords?: number | null
     steps: { name: string; ok: boolean; ms: number; detail?: string; hint?: { ar: string; en: string } }[]
@@ -91,6 +91,13 @@ const SOURCE_META = {
 } as const
 
 const STORE_META = {
+  blob: {
+    ar: "مساحة تخزين ELMINYAWE السحابية — سجلات وإعدادات + وسائط دائمة",
+    en: "ELMINYAWE Cloud Storage — durable records, settings & media",
+    icon: Database,
+    tone: "border-[#2dd4a7]/25 bg-[#2dd4a7]/[0.07] text-[#8ae6c8]",
+    dot: "bg-[#2dd4a7]",
+  },
   catbox: {
     ar: "تخزين Catbox الدائم — الملفات والسجلات معًا، بلا توكنات ولا إعداد",
     en: "Durable Catbox storage — files and records together, zero tokens, zero setup",
@@ -259,14 +266,14 @@ export function AdminPanel() {
       if (data.ok) {
         toast.success(
           tr(
-            `Catbox يعمل بالكامل — ملفات وسجلات (${((data.totalMs || 0) / 1000).toFixed(1)} ث)`,
-            `Catbox works end-to-end — media and records (${((data.totalMs || 0) / 1000).toFixed(1)}s)`
+            `التخزين يعمل بالكامل — سجلات ووسائط (${((data.totalMs || 0) / 1000).toFixed(1)} ث)`,
+            `Storage works end-to-end — records and media (${((data.totalMs || 0) / 1000).toFixed(1)}s)`
           )
         )
       } else if (data.records?.ok) {
-        toast.error(tr("سجلات Catbox سليمة لكن دورة الملفات فشلت — راجع الخطوات", "Catbox records are healthy but the media roundtrip failed — check the steps"))
+        toast.error(tr("السجلات سليمة لكن دورة الوسائط فشلت — راجع الخطوات", "Records are healthy but the media roundtrip failed — check the steps"))
       } else if (data.media?.ok) {
-        toast.error(tr("دورة الملفات سليمة لكن سجلات Catbox فشلت — راجع الخطوات", "The media roundtrip is healthy but Catbox records failed — check the steps"))
+        toast.error(tr("دورة الوسائط سليمة لكن السجلات فشلت — راجع الخطوات", "The media roundtrip is healthy but records failed — check the steps"))
       } else {
         toast.error(tr("فشل اختبار التخزين الدائم", "Durable storage test failed"))
       }
@@ -341,7 +348,7 @@ export function AdminPanel() {
       setTestResult(null)
       const store = data.store || "sqlite"
       toast.success(
-        store === "catbox"
+        store === "blob"
           ? tr("تم الحفظ الدائم — يسري على كل النسخ فورًا", "Saved durably — applies to every instance instantly")
           : store === "memory"
             ? tr("تم الحفظ مؤقتًا (فعّل التخزين الدائم ليستمر)", "Saved temporarily (enable durable storage to keep it)")
@@ -605,8 +612,8 @@ export function AdminPanel() {
                     {storageResult.ok ? <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> : <XCircle className="h-3.5 w-3.5 shrink-0" />}
                     {storageResult.ok
                       ? tr(
-                          `Catbox يعمل بالكامل — رفع وقراءة وتحقق وحذف${typeof storageResult.records?.totalRecords === "number" ? ` · ${storageResult.records.totalRecords} سجل` : ""}`,
-                          `Catbox works end-to-end — upload, read, verify & delete${typeof storageResult.records?.totalRecords === "number" ? ` · ${storageResult.records.totalRecords} records` : ""}`
+                          `التخزين يعمل بالكامل — رفع وقراءة وتحقق وحذف${typeof storageResult.records?.totalRecords === "number" ? ` · ${storageResult.records.totalRecords} سجل` : ""}`,
+                          `Storage works end-to-end — upload, read, verify & delete${typeof storageResult.records?.totalRecords === "number" ? ` · ${storageResult.records.totalRecords} records` : ""}`
                         )
                       : tr("فشل اختبار التخزين الدائم", "Durable storage test failed")}
                     {typeof storageResult.totalMs === "number" && (
@@ -646,14 +653,14 @@ export function AdminPanel() {
                   {storageResult.records && (
                     <div className="mt-2">
                       <p className="font-semibold opacity-90">
-                        {tr("۲ — دورة السجلات (ألبوم Catbox):", "2 — Records roundtrip (Catbox album):")}{" "}
+                        {tr("۲ — دورة السجلات (Blob):", "2 — Records roundtrip (Blob document):")}{" "}
                         <span className={storageResult.records.ok ? "text-[#8ae6c8]" : "text-[#ff8f88]"}>
                           {storageResult.records.ok ? "✓" : "✕"}
                         </span>
                       </p>
                       {storageResult.records.storeDomain && (
                         <p dir="ltr" className="mt-0.5 break-all font-mono text-[10px] opacity-80">
-                          {tr("الألبوم: ", "Album: ")}{storageResult.records.storeDomain}
+                          {tr("المستند: ", "Document: ")}{storageResult.records.storeDomain}
                         </p>
                       )}
                       <div dir="ltr" className="mt-1 flex flex-wrap gap-1.5">
@@ -696,8 +703,8 @@ export function AdminPanel() {
                     {tr("فعّل التخزين الدائم على Vercel (مرة واحدة فقط)", "Enable durable storage on Vercel (one-time setup)")}
                   </div>
                   <ol className="mt-2 list-inside list-decimal space-y-1 ps-1">
-                    <li>{tr("اضبط متغيّر البيئة CATBOX_USERHASH على حسابك (userhash من إدارة الحساب في catbox.moe).", "Set the CATBOX_USERHASH environment variable to your account's userhash (from catbox.moe account manager).")}</li>
-                    <li>{tr("أعد النشر (Redeploy) — بعدها تُحفظ الملفات والسجلات دائمًا على Catbox بلا أي توكنات.", "Redeploy — from then on files AND records persist on Catbox with zero tokens.")}</li>
+                    <li>{tr("اربط مخزن Blob بالمشروع: لوحة Vercel ← Storage ← Create Database ← Blob.", "Connect a Blob store: Vercel dashboard → Storage → Create Database → Blob.")}</li>
+                    <li>{tr("أعد النشر (Redeploy) — بعدها تُحفظ السجلات والإعدادات تلقائيًا بلا أي توكنات.", "Redeploy — from then on records AND settings persist with zero tokens.")}</li>
                   </ol>
                 </div>
               )}
@@ -855,7 +862,7 @@ export function AdminPanel() {
               )}
 
               {/* vercel durability note — only when saves are NOT already durable via Catbox */}
-              {snapshot?.vercel && snapshot.store !== "catbox" && (
+              {snapshot?.vercel && snapshot.store === "memory" && (
                 <div className="mt-3 rounded-xl border border-[#e9a23b]/20 bg-[#e9a23b]/[0.07] p-3 text-[11px] leading-5 text-[#ffd98e]/90">
                   <div className="flex gap-2">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />

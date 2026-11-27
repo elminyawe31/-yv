@@ -7,7 +7,8 @@ function positiveInt(value: string | undefined, fallback: number, upper: number)
   return Number.isSafeInteger(n) && n > 0 && n <= upper ? n : fallback
 }
 
-export const MAX_FILE_MB = positiveInt(process.env.MAX_FILE_MB, 80, 200)
+/* v6.1: 100MB — the OnlyFiles ceiling, so larger videos fit too. */
+export const MAX_FILE_MB = positiveInt(process.env.MAX_FILE_MB, 100, 200)
 export const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 export const MAX_CONCURRENT = positiveInt(process.env.MAX_CONCURRENT_CONVERSIONS, 1, 3)
 /* v6: 180s deadline (was 255s) — shorter doomed attempts cost the account

@@ -50,11 +50,45 @@ function fileSize(file: string): number {
 
 const g = globalThis as unknown as { __elminyaweFfmpeg?: Promise<boolean> }
 
+/* ffmpeg/ffprobe binaries ship inside node_modules via the
+ * @ffmpeg-installer / @ffprobe-installer platform packages (no postinstall
+ * scripts, so bun stays happy). They are NOT imported here — Turbopack
+ * cannot statically resolve the dynamic requires inside those installers.
+ * Instead the binaries are located on disk and shipped through
+ * next.config outputFileTracingIncludes. PATH ffmpeg is the fallback. */
+function resolveBundledBinary(scope: 'ffmpeg-installer' | 'ffprobe-installer', bin: string): string | null {
+  const name = process.platform === 'win32' ? `${bin}.exe` : bin
+  const plats = process.platform === 'win32' ? ['win32-x64'] : ['linux-x64', 'darwin-x64', 'darwin-arm64']
+  const roots = [
+    process.cwd(),
+    path.join(process.cwd(), 'node_modules', `@${scope}`),
+  ]
+  for (const root of roots) {
+    for (const plat of plats) {
+      const candidate = path.join(root, 'node_modules', `@${scope}`, plat, name)
+      try {
+        if (fs.existsSync(candidate)) return candidate
+      } catch {
+        /* not there */
+      }
+    }
+  }
+  return null
+}
+
+function resolveFfmpegPath(): string {
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH
+  return resolveBundledBinary('ffmpeg-installer', 'ffmpeg') ?? resolveFfmpeg()
+}
+
+function resolveFfprobePath(): string {
+  return resolveBundledBinary('ffprobe-installer', 'ffprobe') ?? 'ffprobe'
+}
 /** One-shot probe: is a real ffmpeg binary available on this runtime? */
 export function hasFfmpeg(): Promise<boolean> {
   g.__elminyaweFfmpeg ??= (async () => {
     try {
-      const { stdout } = await run(resolveFfmpeg(), ['-version'], { timeout: 6_000 })
+      const { stdout } = await run(resolveFfmpegPath(), ['-version'], { timeout: 6_000 })
       return /ffmpeg version/i.test(stdout)
     } catch {
       return false
@@ -82,7 +116,7 @@ export async function applyTrim(opts: TrimOptions): Promise<string> {
   /* ---- 1) stream copy (fast, near-keyframe accurate) ---- */
   try {
     await run(
-      resolveFfmpeg(),
+      resolveFfmpegPath(),
       [
         '-y',
         '-hide_banner',
@@ -109,7 +143,7 @@ export async function applyTrim(opts: TrimOptions): Promise<string> {
     ? ['-c:a', 'libmp3lame', '-b:a', '192k']
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart']
   await run(
-    resolveFfmpeg(),
+    resolveFfmpegPath(),
     [
       '-y',
       '-hide_banner',
@@ -268,7 +302,7 @@ export async function embedId3(opts: Id3Options): Promise<string> {
   args.push(out)
 
   try {
-    await run(resolveFfmpeg(), args, { timeout: budget, dir: workDir, signal })
+    await run(resolveFfmpegPath(), args, { timeout: budget, dir: workDir, signal })
   } catch {
     fs.rmSync(out, { force: true })
     /* Metadata is a nicety — never fail the conversion for it. */
@@ -305,7 +339,7 @@ export async function embedMp4Tags(opts: Mp4TagOptions): Promise<string> {
 
   try {
     await run(
-      resolveFfmpeg(),
+      resolveFfmpegPath(),
       [
         '-y',
         '-hide_banner',
@@ -386,7 +420,7 @@ async function probeDuration(file: string): Promise<number> {
   if (!(await hasFfmpeg())) return 0
   try {
     const { stdout } = await run(
-      'ffprobe',
+      resolveFfprobePath(),
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file],
       { timeout: 20_000 },
     )
@@ -436,7 +470,7 @@ export async function compressToFit(opts: CompressToFitOptions): Promise<string>
       throw new Error('الملف طويل جدًا حتى بعد الضغط — جرّب قص المقطع أولًا.')
     }
     await run(
-      resolveFfmpeg(),
+      resolveFfmpegPath(),
       [
         '-y', '-hide_banner', '-loglevel', 'error',
         '-i', file,
@@ -457,7 +491,7 @@ export async function compressToFit(opts: CompressToFitOptions): Promise<string>
     }
     const maxHeight = videoBps < 600_000 ? 360 : videoBps < 1_200_000 ? 480 : 720
     await run(
-      resolveFfmpeg(),
+      resolveFfmpegPath(),
       [
         '-y', '-hide_banner', '-loglevel', 'error',
         '-i', file,

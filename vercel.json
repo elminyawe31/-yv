@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "bun install --no-frozen-lockfile",
   "functions": {
     "src/app/api/convert/route.ts": {
       "maxDuration": 200
@@ -17,6 +18,12 @@
       "maxDuration": 60
     },
     "src/app/api/stats/route.ts": {
+      "maxDuration": 60
+    },
+    "src/app/api/admin/solver/test/route.ts": {
+      "maxDuration": 90
+    },
+    "src/app/api/admin/storage/test/route.ts": {
       "maxDuration": 60
     }
   }
