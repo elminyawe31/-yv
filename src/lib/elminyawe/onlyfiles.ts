@@ -106,6 +106,12 @@ function rememberDl(id: string, url: string): string {
   return url
 }
 
+/** Drop a cached dl token (called when the upstream rejects it as expired). */
+export function invalidateDlCache(id?: string): void {
+  if (id) dlCache.delete(id)
+  else dlCache.clear()
+}
+
 /** Scrape the temp /dl/ token off the file page. Throws when unavailable. */
 async function scrapeDlLink(
   pageUrl: string,

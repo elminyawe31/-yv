@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { type NextRequest } from 'next/server'
 import { resolveBrandedFile, localFileStream } from '@/lib/elminyawe/storage'
-import { resolveOnlyFilesDirect } from '@/lib/elminyawe/onlyfiles'
+import { resolveOnlyFilesDirect, invalidateDlCache } from '@/lib/elminyawe/onlyfiles'
 import { BRAND, MAX_FILE_BYTES } from '@/lib/elminyawe/brand'
 import { clientKey, rateLimit } from '@/lib/elminyawe/rate-limit'
 
@@ -161,8 +161,9 @@ async function proxyBytes(req: NextRequest, dlUrl: string, resHeaders: Headers, 
     // One retry with a FRESH dl token — tokens expire and 403/404/5xx here.
     if ([403, 404, 410].includes(up.status) || up.status >= 500 || up.status === 429) {
       await up.body?.cancel().catch(() => {})
+      invalidateDlCache(id)
       try {
-        dlUrl = await resolveOnlyFilesDirect(id, undefined, { force: true } as never)
+        dlUrl = await resolveOnlyFilesDirect(id, undefined, { signal: controller.signal })
         up = await fetchOnce(dlUrl)
       } catch {
         /* fall through with the original response */
