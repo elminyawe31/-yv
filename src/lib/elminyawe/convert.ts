@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { saveMedia, brandedPathForKey } from './storage'
-import { BRAND, CONVERSION_DEADLINE_MS, HOBBY_TIMEOUT_MESSAGE, MAX_FILE_MB, QUALITY_CHOICES, type MediaExt } from './brand'
+import { BRAND, CONVERSION_DEADLINE_MS, HOBBY_TIMEOUT_MESSAGE, MAX_FILE_BYTES,
+  MAX_FILE_MB, QUALITY_CHOICES, type MediaExt } from './brand'
 import { providerChain, makeWorkDir, cleanupWorkDir } from './providers'
 import { applyTrim, compressToFit, embedId3Smart, embedMp4Tags, downloadCover, type TrimRange } from './postprocess'
 import type { ParsedVideo } from './youtube'
