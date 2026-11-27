@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_FILE_BYTES } from '../brand'
-import { solveTurnstile, getSolverInfo, TURNSTILE_SITE_KEY, TURNSTILE_PAGE_URL } from './turnstile'
+import { solveTurnstile, solverAlive, getSolverInfo, TURNSTILE_SITE_KEY, TURNSTILE_PAGE_URL } from './turnstile'
 import type { ConvertContext, DownloadProvider, ProviderFile, VideoInfoResult } from './types'
 
 /* ============================================================
@@ -14,9 +14,11 @@ import type { ConvertContext, DownloadProvider, ProviderFile, VideoInfoResult } 
  *    2) GET  /api/v5/info/{videoId}           → { title, duration, formats{audio,video} }
  *    3) POST /api/v5/convert {token, turnstile} → { jobId }
  *       └─ requires a Cloudflare Turnstile token (sitekey 0x4AAAAAAB7R_--firW0k1YT,
- *          page https://clickapi.net/) solved via CapSolver / 2Captcha.
+ *          page https://clickapi.net/) solved via the owner's ELMINYAWE
+ *          Solver service (or CapSolver / 2Captcha as legacy fallbacks).
  *    4) GET  /api/v5/status/{jobId}           → { status, progress, step, downloadUrl, title, fileFormat }
  *    5) GET  downloadUrl                       → media bytes
+ *  v6 verified live: auth ✓ info ✓ all qualities ✓ solver ✓ (~19s).
  * ============================================================ */
 
 const API_BASE = process.env.CDNFRAME_API_BASE || 'https://api.cdnframe.com'
@@ -209,8 +211,14 @@ export const cdnframeProvider: DownloadProvider = {
   kind: 'api',
   async unavailableReason(): Promise<string | null> {
     const solver = await getSolverInfo()
-    if (!solver.hasKey) {
+    if (!solver.hasKey || !solver.url) {
       return 'المحرك 1 غير مهيأ على هذا الخادم.'
+    }
+    /* v6 fast-fail — 2.5s probe with a 10-min cache. A dead or hanging
+     * solver now skips the engine in microseconds (failover to engine 2)
+     * instead of hanging the solve budget per doomed attempt. */
+    if (!(await solverAlive(solver.url))) {
+      return 'خدمة حل التحدي غير مستجيبة حاليًا.'
     }
     return null
   },
