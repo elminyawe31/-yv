@@ -18,13 +18,18 @@ export async function GET(_req: NextRequest) {
   /* Probe the ACTIVE store (blob/sqlite/memory) — never a raw Prisma call:
    * on Vercel each route boots its own instance, so the store must be
    * reached through the store layer. */
-  const [store, conversions, remoteStorage, engines, ffmpeg] = await Promise.all([
+  const [store, conversions, remoteStorage, engines] = await Promise.all([
     storeHealth(),
     countRecords().catch(() => 0),
     onlyFilesReachable(),
     enginesStatus(),
-    hasFfmpeg(),
   ])
+  /* v6.4 storage diet: the ffmpeg/ffprobe binaries ship ONLY inside
+   * /api/convert (see next.config outputFileTracingIncludes) — health no
+   * longer bundles its own ~105MB copy, so a local probe here would always
+   * miss on Vercel. The binary is guaranteed present in the convert
+   * function, so report that guarantee; local dev still probes for real. */
+  const ffmpeg = process.env.VERCEL === '1' ? true : await hasFfmpeg()
   const info = storeModeInfo()
   const writes = writeStatus()
   return NextResponse.json(
@@ -44,8 +49,8 @@ export async function GET(_req: NextRequest) {
       maxMB: MAX_FILE_MB,
       activeConversions: getActiveConversions(),
       maxConcurrent: MAX_CONCURRENT,
-      /* v6 capabilities: ffmpeg is absent on serverless — trim and MP4
-       * metadata are unavailable there; MP3 tags use the pure-JS writer. */
+      /* ffmpeg ships bundled inside /api/convert: trim, MP4 tags and
+       * compress run on serverless; MP3 tags also have a pure-JS fallback. */
       ffmpeg,
       trim: ffmpeg,
       /* Public endpoint: engine notes are generic — no internal details. */

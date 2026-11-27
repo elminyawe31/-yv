@@ -57,13 +57,18 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  /* Ship the bundled ffmpeg/ffprobe platform binaries inside the serverless
-   * functions that post-process media. Output file tracing only follows
-   * static requires — the installer packages resolve their binaries
-   * dynamically, so they must be included explicitly. */
+  /* Ship the bundled ffmpeg/ffprobe binaries inside /api/convert ONLY —
+   * exact linux-x64 files, not `**` globs, and NOT a second copy in
+   * /api/health. Every deployment retains its function bundles until the
+   * deployment is deleted, so the duplicated ~105MB copy per deployment
+   * blew through the team Function Storage limit (9/10GB in 30 days).
+   * Output file tracing only follows static requires — the installer
+   * packages resolve binaries dynamically, hence the explicit includes. */
   outputFileTracingIncludes: {
-    '/api/convert': ['./node_modules/@ffmpeg-installer/**', './node_modules/@ffprobe-installer/**'],
-    '/api/health': ['./node_modules/@ffmpeg-installer/**', './node_modules/@ffprobe-installer/**'],
+    '/api/convert': [
+      './node_modules/@ffmpeg-installer/linux-x64/ffmpeg',
+      './node_modules/@ffprobe-installer/linux-x64/ffprobe',
+    ],
   },
   /* No standalone output — keeps the repo portable: `next start` works
    * locally and Vercel uses its own serverless runtime anyway. */
