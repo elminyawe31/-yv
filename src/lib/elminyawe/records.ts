@@ -2,71 +2,42 @@ import crypto from 'node:crypto'
 import type { NextRequest } from 'next/server'
 import { db, ensureSchema } from '@/lib/db'
 import { removeMediaFiles } from './media-cleanup'
-import {
-  catboxAlbumFiles,
-  catboxAlbumEdit,
-  uploadCatboxDocument,
-  fetchCatboxDocumentText,
-  deleteCatboxFiles,
-} from './catbox'
-import { BRAND, CATBOX_USERHASH } from './brand'
+import { readDocText, writeDocText, blobConfigured } from './docstore'
+import { BRAND } from './brand'
 
 /* ============================================================================
- *  ELMINYAWE unified durable store — v5.4 «Catbox ONLY».
+ *  ELMINYAWE unified durable store — v6 «Blob records + OnlyFiles media».
  *
- *  THE OWNER'S DIRECTIVE (restated): "التخزين بشكل كامل يكون على catbox ليس
- *  blob" — EVERYTHING lives on Catbox now: the media FILES (storage.ts) and
- *  these RECORDS (numbers, history, admin settings). Vercel Blob is gone.
+ *  v5.4 kept EVERYTHING on Catbox. Catbox then turned out to hard-block
+ *  datacentre IPs — including every Vercel server — so on compute both the
+ *  records album AND media uploads were unreachable, while every doomed
+ *  upload retry burned the conversion deadline. v6 moves:
+ *    - media FILES   → OnlyFiles (storage.ts)
+ *    - records doc   → ONE JSON document on Vercel Blob (docstore.ts),
+ *                      whose BLOB_* env vars already exist on this project.
  *
- *  WHY AN ALBUM
- *  ------------
- *  Catbox assigns a fresh random id to every upload (verified live: same
- *  bytes → same id [content dedupe], different bytes → different id), so a
- *  document has no stable URL of its own. Catbox ALBUMS are the one stable
- *  pointer the API offers: the 6-char album id never changes, and the
- *  official `editalbum` request type REPLACES the album's whole file list.
- *  So the records document is a single small JSON file whose CURRENT
- *  revision is whatever the album points at:
- *
- *      https://catbox.moe/c/rcs8x8   (created 2026-10-21 with the owner's
- *                                     userhash — permanent, never expires)
- *
- *  WRITE FLOW  upload new json → verify bytes read-back → editalbum points
- *              the album at it alone → best-effort delete of the previous
- *              revision. The album therefore always holds EXACTLY ONE file.
- *  READ FLOW   album page (2KB html) → current file id → Range-first GET of
- *              the json → parse. Content addressing makes the file id a
- *              free version tag for the in-memory cache.
- *
- *  VERIFIED LIVE (2026-10-21, against the official API):
- *    createalbum ✓ · editalbum replaces the list ✓ · deletefiles ✓ ·
- *    account uploads are PERMANENT (FAQ) ✓ · content dedupe ✓.
- *    A file uploaded from the user's PRODUCTION deployment was read back
- *    byte-real through a Range request (12 MB MP3, valid ID3) — while the
- *    dev sandbox's egress mangles uploads (0-byte bodies) and plain GETs.
- *    That is why every read here is Range-first and every write is
- *    verified by a read-back before it is trusted.
+ *  ONE document holds settings + history + counters — the v5.2 class of
+ *  "contradictory views" bugs stays structurally impossible.
  *
  *  MODES
  *  -----
- *    'catbox'  Vercel + CATBOX_USERHASH (baked-in default) — durable,
- *              shared by every instance, zero configuration, zero tokens.
+ *    'blob'    Vercel with BLOB_READ_WRITE_TOKEN — durable, shared by
+ *              every instance, zero extra configuration.
  *    'sqlite'  local dev / self-host (durable on disk).
- *    'memory'  Vercel WITHOUT a userhash — per-instance volatile fallback.
+ *    'memory'  Vercel WITHOUT a Blob token — per-instance volatile fallback.
  *
- *  LIMITS — per the owner's design there is NO storage quota and NO
- *  conversion-count quota. The only cap is MAX_FILE_MB (80 default,
- *  ceiling 200 = Catbox's own limit) enforced in the media pipeline.
- * ============================================================================
- */
+ *  LIMITS — per the owner's design there is NO storage quota. The only
+ *  caps are MAX_FILE_MB (media) and the NEW daily circuit breaker
+ *  (limiter.ts) that protects the Vercel usage allowance from abuse.
+ * ============================================================================ */
 
-export type StoreMode = 'catbox' | 'sqlite' | 'memory'
+export type StoreMode = 'blob' | 'sqlite' | 'memory'
 
 export interface ConversionRecord {
   id: string
   fileKey: string
   ext: 'mp3' | 'mp4'
-  storage: 'catbox' | 'local' | 'blob'
+  storage: 'onlyfiles' | 'local' | 'catbox' | 'blob'
   title: string
   channel?: string | null
   videoId?: string | null
@@ -84,34 +55,22 @@ export interface ConversionRecord {
 
 /* ------------------------------------------------------------------ config */
 
-/**
- * The records album — the stable pointer to the current records document.
- * Created with the owner's userhash on 2026-10-21 (title "ELMINYAWE Records
- * Store"). Override only to point a fork at its own album.
- */
-const RECORDS_ALBUM_SHORT = process.env.ELMINYAWE_RECORDS_ALBUM || 'rcs8x8'
-const ALBUM_TITLE = 'ELMINYAWE Records Store'
-const ALBUM_DESC = 'Internal records index — do not delete'
-const RECORDS_DOC_NAME = 'elminyawe-records.json'
-
 /** Display-log cap. Counters keep lifetime totals; this caps the doc size. */
 const HISTORY_CAP = 500
 /** Keep per-day aggregates for 30 days; older days are pruned on write. */
 const DAY_CAP = 30
 /** Records doc IO budgets (small documents — seconds, not minutes). */
 const DOC_READ_TTL_MS = 4_000
-const DOC_TIMEOUT_MS = 12_000
-const DOC_WRITE_TIMEOUT_MS = 20_000
 /** 500 records × ~300B + counters ≈ 160KB — allow generous headroom. */
 const DOC_MAX_BYTES = 1_500_000
 
 export function storeMode(): StoreMode {
-  /* Self-host override — lets a real server test the catbox path off-Vercel. */
+  /* Self-host override — force a specific store while testing off-Vercel. */
   const forced = (process.env.ELMINYAWE_RECORDS_STORE || '').trim().toLowerCase()
-  if (forced === 'catbox') return 'catbox'
+  if (forced === 'blob') return blobConfigured() ? 'blob' : 'memory'
   if (forced === 'sqlite') return 'sqlite'
   if (process.env.VERCEL) {
-    return CATBOX_USERHASH ? 'catbox' : 'memory'
+    return blobConfigured() ? 'blob' : 'memory'
   }
   return 'sqlite'
 }
@@ -119,12 +78,12 @@ export function storeMode(): StoreMode {
 /** Human label for the storage-mode card in the dashboard. */
 export function storeModeLabel(mode: StoreMode): { ar: string; en: string } {
   switch (mode) {
-    case 'catbox':
-      return { ar: 'تخزين Catbox الدائم — الملفات والسجلات معًا', en: 'Durable Catbox storage — files and records together' }
+    case 'blob':
+      return { ar: 'تخزين Blob دائم — السجلات والإعدادات + وسائط OnlyFiles', en: 'Durable Blob storage — records & settings + OnlyFiles media' }
     case 'sqlite':
       return { ar: 'تخزين محلي دائم', en: 'Durable local storage' }
     default:
-      return { ar: 'ذاكرة مؤقتة (بدون Catbox)', en: 'Volatile memory (no Catbox)' }
+      return { ar: 'ذاكرة مؤقتة (بدون مخزن دائم)', en: 'Volatile memory (no durable store)' }
   }
 }
 
@@ -266,11 +225,10 @@ function unbumpCounters(c: Counters, rec: ConversionRecord): void {
   }
 }
 
-/* -------------------------------------------------- catbox document layer */
+/* --------------------------------------------------- blob document layer */
 
 /** ONE document holds everything — settings, history and counters can never
- *  disagree with each other again (the v5.2 "contradictory views" bug class
- *  is structurally impossible with a single source of truth). */
+ *  disagree with each other again (single source of truth). */
 interface RecordsDoc {
   v: 1
   settings: Record<string, string>
@@ -286,7 +244,7 @@ function sanitizeRecord(raw: unknown): ConversionRecord | null {
   const r = raw as Partial<ConversionRecord> | null
   if (!r || typeof r.id !== 'string' || typeof r.fileKey !== 'string') return null
   const ext = r.ext === 'mp4' ? 'mp4' : 'mp3'
-  const storage = (['catbox', 'local', 'blob'].includes(String(r.storage)) ? r.storage : 'local') as ConversionRecord['storage']
+  const storage = (['onlyfiles', 'local', 'catbox', 'blob'].includes(String(r.storage)) ? r.storage : 'local') as ConversionRecord['storage']
   const createdAt = typeof r.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(r.createdAt) ? r.createdAt : new Date().toISOString()
   return {
     id: r.id.slice(0, 64),
@@ -325,9 +283,7 @@ function sanitizeDoc(raw: unknown): RecordsDoc | null {
 }
 
 function serializeDoc(doc: RecordsDoc): string {
-  /* Stable field order keeps revisions byte-stable for identical states —
-   * catbox's content dedupe then returns the SAME id, which skips pointless
-   * album edits on no-op writes. */
+  /* Stable field order keeps revisions byte-stable for identical states. */
   return JSON.stringify({
     v: 1,
     settings: doc.settings,
@@ -338,15 +294,12 @@ function serializeDoc(doc: RecordsDoc): string {
 
 interface DocCache {
   at: number
-  fileId: string | null
   doc: RecordsDoc
 }
 
 const g = globalThis as unknown as {
   __elminyaweRecordsDoc?: DocCache
   __elminyaweRecords?: MemState
-  /** Last error from the catbox doc layer — surfaced by the self-test. */
-  __elminyaweDocError?: string
 }
 
 /* --------------------------------------------------------- memory mirror */
@@ -382,13 +335,11 @@ function mirrorToDoc(): RecordsDoc {
   }
 }
 
-/** Read the CURRENT records doc (album → file → json), with a tiny TTL cache.
+/** Read the CURRENT records doc with a tiny TTL cache.
  * A missing/empty/invalid doc is NOT an error — it is the fresh/bootstrap
  * state (the very first write will create it). Network problems throw.
  *
- * SINGLE-FLIGHT: concurrent callers (getUsage + listRecords in one request)
- * share one in-flight read, so a flaky network window can never produce
- * mixed outcomes — the dashboards always agree with each other. */
+ * SINGLE-FLIGHT: concurrent callers share one in-flight read. */
 let docInFlight: Promise<DocCache> | null = null
 
 async function readDoc(force = false): Promise<DocCache> {
@@ -403,32 +354,22 @@ async function readDoc(force = false): Promise<DocCache> {
 }
 
 async function readDocOnce(): Promise<DocCache> {
-
-  const entries = await catboxAlbumFiles(RECORDS_ALBUM_SHORT, { timeoutMs: DOC_TIMEOUT_MS })
-  const jsonEntry = entries.find((e) => e.ext.toLowerCase() === 'json') ?? null
   let doc = emptyDoc()
   let networkFailed = false
-  if (jsonEntry) {
-    const url = `https://files.catbox.moe/${jsonEntry.id}.${jsonEntry.ext}`
-    try {
-      const text = await fetchCatboxDocumentText(url, { timeoutMs: DOC_TIMEOUT_MS, maxBytes: DOC_MAX_BYTES })
-      /* 0-byte / unparseable content is the pre-bootstrap state (the very
-       * first successful write replaces it) — NOT an error. */
-      doc = sanitizeDoc(safeJsonParse(text)) ?? emptyDoc()
-    } catch {
-      /* The pointed file could not be FETCHED at all (network window) —
-       * degrade to the in-memory mirror when it holds data so a flaky read
-       * never blanks the dashboards; otherwise treat as bootstrap state. */
-      networkFailed = true
-      doc = emptyDoc()
-    }
+  try {
+    const text = await readDocText()
+    /* null = fresh/bootstrap state; 0-byte/unparseable = same treatment. */
+    doc = (text ? sanitizeDoc(safeJsonParse(text)) : null) ?? emptyDoc()
+  } catch {
+    networkFailed = true
+    doc = emptyDoc()
   }
   if (networkFailed && (mem.history.length || mem.counters.total || mem.settings.size)) {
-    /* Serve the mirror WITHOUT caching it as the album state — the next
+    /* Serve the mirror WITHOUT caching it as the durable state — the next
      * successful read replaces it with the durable truth. */
-    return { at: Date.now() - DOC_READ_TTL_MS, fileId: jsonEntry?.id ?? null, doc: mirrorToDoc() }
+    return { at: Date.now() - DOC_READ_TTL_MS, doc: mirrorToDoc() }
   }
-  const result: DocCache = { at: Date.now(), fileId: jsonEntry?.id ?? null, doc }
+  const result: DocCache = { at: Date.now(), doc }
   g.__elminyaweRecordsDoc = result
   mirrorDoc(doc)
   return result
@@ -442,79 +383,16 @@ function safeJsonParse(text: string): unknown {
   }
 }
 
-/** Persist a NEW doc revision: upload → verify bytes → repoint the album →
- * drop the superseded revision. Every step is verified because this is the
- * single source of truth for the site's numbers. */
+/** Persist a NEW doc revision (overwrite-safe del-then-put inside docstore). */
 async function writeDoc(doc: RecordsDoc): Promise<void> {
   const text = serializeDoc(doc)
-  const bytes = Buffer.byteLength(text, 'utf8')
-  if (bytes > DOC_MAX_BYTES) {
-    /* Defensive: never upload an oversized doc — trim history instead. */
+  if (Buffer.byteLength(text, 'utf8') > DOC_MAX_BYTES) {
+    /* Defensive: never write an oversized doc — trim history instead. */
     doc.history = doc.history.slice(0, Math.floor(HISTORY_CAP / 2))
     return writeDoc(doc)
   }
-
-  /* 1) upload the revision to the owner's account */
-  const up = await uploadCatboxDocument(RECORDS_DOC_NAME, text, {
-    userhash: CATBOX_USERHASH,
-    timeoutMs: DOC_WRITE_TIMEOUT_MS,
-  })
-
-  /* 2) verify the stored bytes read back EXACTLY. Reads can be flaky on
-   *    filtered networks (empty bodies during bad windows) — retry a few
-   *    times before declaring the UPLOAD corrupted, so a real upload is
-   *    never rejected just because one read got mangled. */
-  let verified = false
-  for (let i = 0; i < 3 && !verified; i++) {
-    if (i > 0) await sleep(400)
-    try {
-      const readBack = await fetchCatboxDocumentText(up.url, {
-        timeoutMs: DOC_TIMEOUT_MS,
-        maxBytes: DOC_MAX_BYTES,
-      })
-      verified = readBack.trim() === text
-    } catch {
-      /* read attempt failed — retry */
-    }
-  }
-  if (!verified) {
-    throw new Error('تحقق قراءة مستند السجلات فشل — البايتات المخزنة لا تطابق المُرسلة.')
-  }
-
-  /* 3) repoint the album at the new revision (editalbum replaces the list). */
-  const edit = await catboxAlbumEdit(RECORDS_ALBUM_SHORT, [`${up.id}.json`], {
-    userhash: CATBOX_USERHASH,
-    title: ALBUM_TITLE,
-    desc: ALBUM_DESC,
-    timeoutMs: DOC_WRITE_TIMEOUT_MS,
-  })
-  if (!edit.ok) {
-    throw new Error(`تعذّر تحديث ألبوم السجلات: ${edit.error || `HTTP ${edit.status}`}`)
-  }
-
-  /* 4) confirm the album now points at the new revision (reads can be
-   *    flaky on filtered networks — a couple of retries before giving up). */
-  let confirmed = false
-  for (let i = 0; i < 3 && !confirmed; i++) {
-    if (i > 0) await sleep(400)
-    try {
-      const entries = await catboxAlbumFiles(RECORDS_ALBUM_SHORT, { timeoutMs: DOC_TIMEOUT_MS })
-      confirmed = entries.some((e) => e.id === up.id && e.ext.toLowerCase() === 'json')
-    } catch {
-      /* retry */
-    }
-  }
-  if (!confirmed) {
-    throw new Error('ألبوم السجلات لا يشير إلى المراجعة الجديدة بعد التحديث.')
-  }
-
-  /* 5) drop the superseded revision from the account (best-effort). */
-  const previous = g.__elminyaweRecordsDoc?.fileId
-  if (previous && previous !== up.id) {
-    void deleteCatboxFiles([`${previous}.json`], { userhash: CATBOX_USERHASH, timeoutMs: 15_000 }).catch(() => {})
-  }
-
-  g.__elminyaweRecordsDoc = { at: Date.now(), fileId: up.id, doc }
+  await writeDocText(text)
+  g.__elminyaweRecordsDoc = { at: Date.now(), doc }
   mirrorDoc(doc)
 }
 
@@ -530,11 +408,10 @@ async function mutateDoc(fn: (current: RecordsDoc) => RecordsDoc | null): Promis
       return next
     } catch (err) {
       lastErr = err
-      g.__elminyaweDocError = String((err as Error).message || err).slice(0, 200)
       if (attempt < 2) await sleep(300 + attempt * 400)
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('catbox records mutation failed')
+  throw lastErr instanceof Error ? lastErr : new Error('blob records mutation failed')
 }
 
 /* ---------------------------------------------------------- public API */
@@ -557,7 +434,7 @@ export async function getUsage(ownerKey: string): Promise<UsageInfo> {
       })
       return { count: agg._count._all || 0, bytes: agg._sum.sizeBytes || 0 }
     }
-    if (mode === 'catbox') {
+    if (mode === 'blob') {
       const { doc } = await readDoc()
       const mine = doc.counters.byOwner[ownerKey]
       return { count: mine?.count ?? 0, bytes: mine?.bytes ?? 0 }
@@ -574,7 +451,7 @@ export async function getUsage(ownerKey: string): Promise<UsageInfo> {
 export interface CreateRecordInput {
   fileKey: string
   ext: 'mp3' | 'mp4'
-  storage: 'catbox' | 'local' | 'blob'
+  storage: 'onlyfiles' | 'local' | 'catbox' | 'blob'
   title: string
   videoId?: string | null
   thumbnail?: string | null
@@ -587,10 +464,10 @@ export interface CreateRecordInput {
 }
 
 /**
- * Persist one conversion record — mode-aware, with read-back verification.
- * Returns the stored record. Throws only after a retry; the caller decides
- * whether to surface a warning (the file itself is already safely stored —
- * history must not fail the request).
+ * Persist one conversion record — mode-aware. Returns the stored record.
+ * Throws only after a retry; the caller decides whether to surface a
+ * warning (the file itself is already safely stored — history must not
+ * fail the request).
  */
 export async function createRecord(input: CreateRecordInput): Promise<ConversionRecord> {
   const record: ConversionRecord = {
@@ -637,9 +514,7 @@ export async function createRecord(input: CreateRecordInput): Promise<Conversion
       })
     } catch (err) {
       /* Re-converting the same video can dedupe to the SAME external file
-       * key (Catbox reuses the key for identical content). In that case
-       * refresh the existing row instead of failing — the history must
-       * always reflect the latest conversion, never error out. */
+       * key. In that case refresh the existing row instead of failing. */
       const code = (err as { code?: string }).code
       if (code !== 'P2002') throw err
       await db.conversion.update({
@@ -663,7 +538,7 @@ export async function createRecord(input: CreateRecordInput): Promise<Conversion
     return record
   }
 
-  if (mode === 'catbox') {
+  if (mode === 'blob') {
     try {
       await mutateDoc((cur) => {
         const history = [record, ...cur.history.filter((r) => r.fileKey !== record.fileKey)].slice(0, HISTORY_CAP)
@@ -710,7 +585,7 @@ export async function listRecords(opts: ListOptions = {}): Promise<ConversionRec
       })
       return rows.map(rowToRecord)
     }
-    if (mode === 'catbox') {
+    if (mode === 'blob') {
       const { doc } = await readDoc()
       const filtered = opts.ownerKey ? doc.history.filter((r) => r.ownerKey === opts.ownerKey) : doc.history
       return filtered.slice(0, limit)
@@ -747,7 +622,7 @@ function rowToRecord(row: {
     id: row.id,
     fileKey: row.fileKey,
     ext: row.ext === 'mp4' ? 'mp4' : 'mp3',
-    storage: (['catbox', 'local', 'blob'].includes(row.storage) ? row.storage : 'local') as ConversionRecord['storage'],
+    storage: (['onlyfiles', 'local', 'catbox', 'blob'].includes(row.storage) ? row.storage : 'local') as ConversionRecord['storage'],
     title: row.title,
     channel: row.channel,
     videoId: row.videoId,
@@ -781,7 +656,7 @@ export async function deleteRecord(id: string, ownerKey: string | null): Promise
       removeMediaFiles(row.fileKey, row.ext, row.storage)
       return 1
     }
-    if (mode === 'catbox') {
+    if (mode === 'blob') {
       let removed: ConversionRecord | null = null
       await mutateDoc((cur) => {
         const idx = cur.history.findIndex((r) => r.id === id && (!ownerKey || r.ownerKey === ownerKey))
@@ -824,7 +699,7 @@ export async function deleteAllRecords(ownerKey: string | null): Promise<number>
       for (const r of rows) removeMediaFiles(r.fileKey, r.ext, r.storage)
       return count
     }
-    if (mode === 'catbox') {
+    if (mode === 'blob') {
       let doomed: ConversionRecord[] = []
       await mutateDoc((cur) => {
         doomed = ownerKey ? cur.history.filter((r) => r.ownerKey === ownerKey) : cur.history
@@ -903,7 +778,7 @@ export async function statsAggregates(): Promise<StatsAggregates> {
         if (row.ext === 'mp3') out.mp3 += 1
         else if (row.ext === 'mp4') out.mp4 += 1
       }
-    } else if (mode === 'catbox') {
+    } else if (mode === 'blob') {
       counters = (await readDoc()).doc.counters
     } else {
       counters = mem.counters
@@ -937,7 +812,7 @@ export async function statsAggregates(): Promise<StatsAggregates> {
 /** Read an admin setting (solver URL, gateway API key…). */
 export async function getSetting(key: string): Promise<string | null> {
   const mode = storeMode()
-  if (mode === 'catbox') {
+  if (mode === 'blob') {
     try {
       const { doc } = await readDoc()
       const v = doc.settings[key]
@@ -965,7 +840,7 @@ export async function getSetting(key: string): Promise<string | null> {
 export async function setSetting(key: string, value: string | null): Promise<boolean> {
   const mode = storeMode()
   let ok = true
-  if (mode === 'catbox') {
+  if (mode === 'blob') {
     try {
       await mutateDoc((cur) => {
         const settings = { ...cur.settings }
@@ -974,7 +849,7 @@ export async function setSetting(key: string, value: string | null): Promise<boo
         return { v: 1, settings, history: cur.history, counters: cur.counters }
       })
     } catch (err) {
-      console.warn('[records] setSetting(catbox):', String((err as Error).message).slice(0, 120))
+      console.warn('[records] setSetting(blob):', String((err as Error).message).slice(0, 120))
       ok = false
     }
   } else if (mode === 'sqlite') {
@@ -1004,7 +879,7 @@ export function storeModeInfo() {
   const mode = storeMode()
   return {
     mode,
-    persistent: mode === 'catbox' || mode === 'sqlite',
+    persistent: mode === 'blob' || mode === 'sqlite',
     label: storeModeLabel(mode),
   }
 }
@@ -1013,11 +888,11 @@ export function storeModeInfo() {
 export async function storeHealth(): Promise<{ mode: StoreMode; ok: boolean }> {
   const mode = storeMode()
   if (mode === 'memory') return { mode, ok: true }
-  if (mode === 'catbox') {
+  if (mode === 'blob') {
     try {
-      /* The album page IS the store's root — reaching it proves the whole
-       * pointer chain is alive (the doc fetch is verified inside readDoc). */
-      await catboxAlbumFiles(RECORDS_ALBUM_SHORT, { timeoutMs: DOC_TIMEOUT_MS })
+      /* readDocText answers null for a missing doc (fine) and throws on
+       * network/auth failures (not fine) — that distinction is the probe. */
+      await readDocText()
       return { mode, ok: true }
     } catch {
       return { mode, ok: false }
@@ -1043,7 +918,7 @@ export async function countRecords(): Promise<number> {
       return mem.counters.total
     }
   }
-  if (mode === 'catbox') {
+  if (mode === 'blob') {
     try {
       const { doc } = await readDoc()
       return doc.counters.total
@@ -1069,7 +944,7 @@ export interface StorageSelfTestResult {
   mode: StoreMode
   ok: boolean
   totalMs: number
-  /** The stable records pointer (album URL) when running the catbox store. */
+  /** The stable records pointer when running the blob store. */
   storeDomain?: string
   totalRecords: number | null
   steps: StorageSelfTestStep[]
@@ -1077,33 +952,33 @@ export interface StorageSelfTestResult {
 
 const SELFTEST_KEY = 'storage_probe'
 
-/** Map a raw catbox error to actionable owner guidance. */
+/** Map a raw blob error to actionable owner guidance. */
 function classifyStoreError(err: unknown): { ar: string; en: string } | undefined {
   const msg = String((err as Error)?.message || err || '')
   if (!msg) return undefined
-  if (/412|Invalid uploader/i.test(msg))
+  if (/BLOB_READ_WRITE_TOKEN/.test(msg))
     return {
-      ar: 'Catbox رفضت رفع هذا الخادم — تحقق من CATBOX_USERHASH ثم أعد المحاولة',
-      en: 'Catbox rejected this server — check CATBOX_USERHASH and retry',
+      ar: 'توكن Blob غير مضبوط — اربط مخزن Blob بالمشروع من لوحة Vercel (Storage)',
+      en: 'Blob token missing — connect a Blob store in the Vercel dashboard (Storage)',
     }
-  if (/فشل رفع مستند|تعذّر تحديث ألبوم|لا يشير إلى المراجعة|لا تطابق/i.test(msg))
+  if (/Access denied|forbidden/i.test(msg))
     return {
-      ar: 'كتابة السجلات على Catbox فشلت رغم المحاولات — الشبكة تحجب أو تُفسد الرفع من هذا الخادم مؤقتًا؛ على نشر Vercel تعمل (جرّب من هناك)',
-      en: 'Writing records to Catbox failed after retries — this network is blocking/corrupting uploads right now; it works from the Vercel deployment (try there)',
+      ar: 'رفض Blob الوصول — التوكن قد يكون قديمًا؛ أعد ربط المخزن من Storage',
+      en: 'Blob denied access — the token may be stale; reconnect the store from Storage',
     }
   if (/timed?\s?out|timeout|abort/i.test(msg))
     return {
-      ar: 'مهلة شبكة أثناء الوصول لـ Catbox — أعد المحاولة بعد لحظات',
-      en: 'Network timeout reaching Catbox — try again in a moment',
+      ar: 'مهلة شبكة أثناء الوصول للتخزين — أعد المحاولة بعد لحظات',
+      en: 'Network timeout reaching storage — try again in a moment',
     }
   return undefined
 }
 
 /**
  * Full live roundtrip through the ACTIVE records store with real
- * diagnostics: album read → write probe → durable read (cache-bypassed) →
- * verify → cleanup → health → count. Never lets the read-cache mask a
- * broken durable read, and captures classified error hints.
+ * diagnostics: write probe → durable read (cache-bypassed) → verify →
+ * cleanup → health → count. Never lets the read-cache mask a broken
+ * durable read, and captures classified error hints.
  */
 export async function storageSelfTest(): Promise<StorageSelfTestResult> {
   const mode = storeMode()
@@ -1119,38 +994,17 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
       ms: 0,
       error: 'memory mode',
       hint: {
-        ar: 'لا يوجد CATBOX_USERHASH على هذه النسخة — الافتراضي المضمّن يعمل على Vercel بلا أي إعداد',
-        en: 'No CATBOX_USERHASH on this instance — the built-in default works on Vercel with zero setup',
+        ar: 'لا يوجد مخزن دائم على هذه النسخة — على Vercel اربط مخزن Blob من Storage، ومحليًا سيستخدم SQLite تلقائيًا',
+        en: 'No durable store on this instance — on Vercel connect a Blob store from Storage; local dev auto-uses SQLite',
       },
     })
     return { mode, ok: false, totalMs: 0, totalRecords: null, steps }
   }
 
-  /* --- catbox mode: the real production store ---------------------------- */
-  if (mode === 'catbox') {
-    g.__elminyaweDocError = undefined
-
-    /* 1) album — the stable pointer must be readable. */
+  /* --- blob mode: the production store ----------------------------------- */
+  if (mode === 'blob') {
+    /* 1) write (read-modify-write preserves the other settings keys). */
     let t0 = Date.now()
-    let albumOk = false
-    let albumErr: unknown = null
-    try {
-      const entries = await catboxAlbumFiles(RECORDS_ALBUM_SHORT, { timeoutMs: DOC_TIMEOUT_MS })
-      albumOk = true
-      void entries
-    } catch (err) {
-      albumErr = err
-    }
-    steps.push({
-      name: 'album',
-      ok: albumOk,
-      ms: Date.now() - t0,
-      error: albumOk ? undefined : String((albumErr as Error)?.message || albumErr).slice(0, 200),
-      hint: albumOk ? undefined : classifyStoreError(albumErr),
-    })
-
-    /* 2) write (read-modify-write preserves the other settings keys). */
-    t0 = Date.now()
     let writeOk = false
     let writeErr: unknown = null
     try {
@@ -1167,8 +1021,7 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
       hint: writeOk ? undefined : classifyStoreError(writeErr),
     })
 
-    /* 3) durable read — force=true bypasses the in-memory cache so the
-     * probe proves REAL storage, not the write's own echo. */
+    /* 2) durable read — force=true bypasses the in-memory cache. */
     t0 = Date.now()
     let readValue: string | null = null
     let readErr: unknown = null
@@ -1186,11 +1039,11 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
       hint: readValue !== null ? undefined : classifyStoreError(readErr),
     })
 
-    /* 4) verify exact roundtrip. */
+    /* 3) verify exact roundtrip. */
     const verifyOk = readValue === probeValue
     steps.push({ name: 'verify', ok: verifyOk, ms: 0 })
 
-    /* 5) cleanup (best-effort). */
+    /* 4) cleanup (best-effort). */
     t0 = Date.now()
     let deleteOk = false
     try {
@@ -1205,7 +1058,7 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
     }
     steps.push({ name: 'delete', ok: deleteOk, ms: Date.now() - t0 })
 
-    /* 6+7) health + count. */
+    /* 5+6) health + count. */
     t0 = Date.now()
     const health = await storeHealth()
     steps.push({ name: 'health', ok: health.ok, ms: Date.now() - t0 })
@@ -1220,9 +1073,9 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
 
     return {
       mode,
-      ok: albumOk && writeOk && readValue !== null && verifyOk && health.ok,
+      ok: writeOk && readValue !== null && verifyOk && health.ok,
       totalMs: Date.now() - startedAt,
-      storeDomain: `https://catbox.moe/c/${RECORDS_ALBUM_SHORT}`,
+      storeDomain: 'Vercel Blob — elminyawe/records.json',
       totalRecords: total,
       steps,
     }

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { type NextRequest } from 'next/server'
 import { resolveBrandedFile, localFileStream } from '@/lib/elminyawe/storage'
+import { resolveOnlyFilesDirect, invalidateDlCache } from '@/lib/elminyawe/onlyfiles'
 import { BRAND, MAX_FILE_BYTES } from '@/lib/elminyawe/brand'
 import { clientKey, rateLimit } from '@/lib/elminyawe/rate-limit'
 
@@ -8,28 +9,25 @@ export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 
 /* ============================================================
- *  /e/:file — the branded public media link (v3.5)
+ *  /e/:file — the branded public media link (v6)
  *
  *  BANDWIDTH ARCHITECTURE (why this route redirects):
- *  Vercel's "Fast Origin Transfer" quota (10 GB/month on Hobby)
- *  counts EVERY byte a serverless function streams back through
- *  the CDN. Proxying media bytes here previously burned tens of
- *  GB per month (players re-fetch ranges, embeds, reshares…).
+ *  Vercel's "Fast Origin Transfer" quota counts EVERY byte a serverless
+ *  function streams back through the CDN. Proxying media bytes here
+ *  previously burned tens of GB per month (players re-fetch ranges,
+ *  embeds, reshares…) — one of the two quota killers that got the old
+ *  account suspended.
  *
- *  Now:
- *   • Catbox-hosted files → HTTP 307 straight to the storage URL.
- *     The bytes never touch Vercel Compute — bandwidth ≈ 0, and
- *     the CDN caches the tiny redirect itself (s-maxage=1d).
- *   • ?download=1 → still proxied ONCE per explicit user click,
- *     so the browser gets a branded attachment filename. Set
- *     ELMINYAWE_DIRECT_DOWNLOADS=1 to redirect these too (zero
- *     compute bandwidth, filename falls back to the storage key).
+ *  Now (OnlyFiles, v6):
+ *   • Every /e/ link resolves the TEMP /dl/ token (3-min in-process
+ *     cache) and answers HTTP 307 straight to it — the bytes never touch
+ *     Vercel Compute. Range requests work end-to-end (verified 206).
+ *   • ?download=1 → proxied ONCE per explicit click so the browser gets
+ *     a branded attachment filename — set ELMINYAWE_DIRECT_DOWNLOADS=1
+ *     to redirect these too (zero compute bandwidth).
  *   • ?proxy=1 → force the byte-proxy (escape hatch for visitors whose
- *     ISP DNS-blocks catbox — see the Connectivity section of the FAQ).
+ *     ISP blocks onlyfiles).
  *   • Local/mirrored files (dev) → streamed from disk as before.
- *   • v5.4: media files live ONLY on Catbox (no Blob file objects),
- *     and catbox keys resolve statelessly — files.catbox.moe/{key}.{ext}
- *     keeps working without any database lookup.
  * ============================================================ */
 
 function directDownloadsEnabled(): boolean {
@@ -45,14 +43,14 @@ function setCommonHeaders(resHeaders: Headers, ext: string, download: boolean, f
   )
 }
 
-/** 307 → storage URL. The redirect is tiny and CDN-cacheable. */
+/** 307 → direct storage URL. The redirect is tiny and CDN-cacheable. */
 function redirectTo(url: string): Response {
   return new Response(null, {
     status: 307,
     headers: {
       Location: url,
-      // Edge-cached for a day, browsers may keep it 10 minutes.
-      'Cache-Control': 'public, max-age=600, s-maxage=86400, stale-while-revalidate=604800',
+      // dl tokens outlive the cache window; keep it conservative anyway.
+      'Cache-Control': 'public, max-age=60, s-maxage=120, stale-while-revalidate=600',
     },
   })
 }
@@ -78,7 +76,7 @@ async function handle(req: NextRequest, fileParam: string) {
 
   const file = resolveBrandedFile(fileParam)
   if (!file) {
-    /* v5.3 — tell the visitor WHY an L-key link died: it predates the
+    /* tell the visitor WHY an L-key link died: it predates the
      * durable-storage fix and lived only on the old ephemeral disk. */
     const expired = new RegExp(`^${BRAND}-L[A-Za-z0-9_-]{4,}\\.(mp3|mp4)$`).test(fileParam)
     return new Response(
@@ -95,7 +93,7 @@ async function handle(req: NextRequest, fileParam: string) {
   const resHeaders = new Headers()
   setCommonHeaders(resHeaders, file.ext, download, brandedName)
 
-  // ---------- Local storage (or local mirror of a catbox upload) ----------
+  // ---------- Local storage (or warm local mirror of a cloud upload) ----------
   if (file.storage === 'local' || file.localPath) {
     const stat = fs.statSync(file.localPath || file.url)
     const total = stat.size
@@ -122,19 +120,27 @@ async function handle(req: NextRequest, fileParam: string) {
     return new Response(localFileStream(file.localPath || file.url), { status: 200, headers: resHeaders })
   }
 
-  // ---------- Catbox: redirect by default (bandwidth ≈ 0) ----------
-  // Players, embeds, <img>/preview opens and reshares all follow the 307
-  // straight to storage — none of those bytes touch Vercel Compute.
-  if (file.storage === 'catbox' && file.url) {
-    if (!forceProxy && !(download && !directDownloadsEnabled())) {
-      return redirectTo(download ? `${file.url}${file.url.includes('?') ? '&' : '?'}download=1` : file.url)
+  // ---------- OnlyFiles: resolve the temp direct URL, then redirect ----------
+  if (file.storage === 'onlyfiles') {
+    let dlUrl: string
+    try {
+      dlUrl = await resolveOnlyFilesDirect(file.id, file.ext, { signal: req.signal })
+    } catch (err) {
+      console.warn('[playback] resolve failed:', String((err as Error).message || err).slice(0, 140), '| key:', file.id)
+      return new Response('Media unavailable — أعد المحاولة بعد لحظات', { status: 502 })
     }
+    if (!forceProxy && !(download && !directDownloadsEnabled())) {
+      return redirectTo(dlUrl)
+    }
+    /* fall through to the byte-proxy (explicit download clicks or ?proxy=1) */
+    return proxyBytes(req, dlUrl, resHeaders, file.id)
   }
 
-  // ---------- Byte-proxy (explicit download clicks or ?proxy=1) ----------
-  const proxyUrl = file.url
-  if (!proxyUrl) return new Response('Storage unavailable', { status: 502 })
+  return new Response('Storage unavailable', { status: 502 })
+}
 
+/** Byte-proxy with Range pass-through + one FRESH-resolve retry (token expiry). */
+async function proxyBytes(req: NextRequest, dlUrl: string, resHeaders: Headers, id: string): Promise<Response> {
   const rangeHeader = req.headers.get('range')
   if (rangeHeader && (rangeHeader.length > 120 || !/^bytes=(?:\d+-\d*|-\d+)$/.test(rangeHeader))) {
     return new Response(null, { status: 416 })
@@ -142,8 +148,8 @@ async function handle(req: NextRequest, fileParam: string) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 60_000)
   req.signal.addEventListener('abort', () => controller.abort(), { once: true })
-  const fetchOnce = () =>
-    fetch(proxyUrl, {
+  const fetchOnce = (url: string) =>
+    fetch(url, {
       method: 'GET',
       cache: 'no-store',
       headers: { 'User-Agent': 'Mozilla/5.0', Accept: '*/*', ...(rangeHeader ? { Range: rangeHeader } : {}) },
@@ -151,12 +157,17 @@ async function handle(req: NextRequest, fileParam: string) {
       signal: controller.signal,
     })
   try {
-    let up = await fetchOnce()
-    // One retry on network-level/5xx failures — catbox reads can be flaky.
-    if (up.status >= 500 || up.status === 429) {
+    let up = await fetchOnce(dlUrl)
+    // One retry with a FRESH dl token — tokens expire and 403/404/5xx here.
+    if ([403, 404, 410].includes(up.status) || up.status >= 500 || up.status === 429) {
       await up.body?.cancel().catch(() => {})
-      await new Promise((r) => setTimeout(r, 900))
-      up = await fetchOnce()
+      invalidateDlCache(id)
+      try {
+        dlUrl = await resolveOnlyFilesDirect(id, undefined, { signal: controller.signal })
+        up = await fetchOnce(dlUrl)
+      } catch {
+        /* fall through with the original response */
+      }
     }
     if (up.status === 416) {
       const value = up.headers.get('content-range')
@@ -202,30 +213,8 @@ async function handle(req: NextRequest, fileParam: string) {
     if (!up.body) return new Response(null, { status: 502, headers: resHeaders })
     return new Response(up.body, { status: up.status, headers: resHeaders })
   } catch (err) {
-    // Network error — retry once before giving up (mirror-less legacy files).
-    try {
-      const up = await fetchOnce()
-      if (up.ok) {
-        const cl0 = up.headers.get('content-length')
-        if (req.method === 'HEAD') {
-          await up.body?.cancel().catch(() => {})
-          if (cl0) resHeaders.set('Content-Length', cl0)
-          return new Response(null, { status: 200, headers: resHeaders })
-        }
-        if (!up.body) {
-          /* no body to stream — fall through to the error below */
-        } else {
-          if (cl0) resHeaders.set('Content-Length', cl0)
-          return new Response(up.body, { status: up.status, headers: resHeaders })
-        }
-      } else {
-        await up.body?.cancel().catch(() => {})
-      }
-    } catch {
-      /* second attempt failed too — fall through */
-    }
     const e = err as Error & { cause?: Error }
-    console.warn('[playback]', String(e.message || e), '| cause:', String(e.cause?.message || ''), '| key:', file.id)
+    console.warn('[playback] proxy failed:', String(e.message || e), '| cause:', String(e.cause?.message || ''), '| key:', id)
     return new Response('Media unavailable', { status: 502 })
   } finally {
     clearTimeout(timer)

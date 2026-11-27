@@ -1,13 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { run } from './runner'
-import { resolveFfmpeg, type MediaExt } from './brand'
+import { resolveFfmpeg, BRAND, type MediaExt } from './brand'
 
 /* ============================================================
  *  Post-processing: clip trimming + ID3 metadata embedding
  *  Runs on the provider output inside the work dir, before
  *  the file is saved to storage. Uses stream copy first for
  *  speed, falling back to a re-encode when copy cuts nothing.
+ *
+ *  v6 — FFmpeg REALITY CHECK: ffmpeg does NOT exist on Vercel
+ *  serverless. hasFfmpeg() probes once per instance and every
+ *  ffmpeg-dependent feature now fails FAST with a clear message
+ *  instead of spawning doomed processes. MP3 tagging is restored
+ *  on Vercel via embedId3Buffer() — a pure-JS ID3v2.3 writer
+ *  (UTF-16 text frames + APIC cover art, zero dependencies).
  * ============================================================ */
 
 export interface TrimRange {
@@ -39,11 +46,32 @@ function fileSize(file: string): number {
   }
 }
 
+/* ---------------- ffmpeg availability (cached per instance) ---------------- */
+
+const g = globalThis as unknown as { __elminyaweFfmpeg?: Promise<boolean> }
+
+/** One-shot probe: is a real ffmpeg binary available on this runtime? */
+export function hasFfmpeg(): Promise<boolean> {
+  g.__elminyaweFfmpeg ??= (async () => {
+    try {
+      const { stdout } = await run(resolveFfmpeg(), ['-version'], { timeout: 6_000 })
+      return /ffmpeg version/i.test(stdout)
+    } catch {
+      return false
+    }
+  })()
+  return g.__elminyaweFfmpeg
+}
+
+const NO_FFMPEG_MESSAGE = 'ffmpeg غير متاح على هذا الخادم — هذه الميزة تعمل في التشغيل الذاتي فقط.'
+
 /**
  * Cut [start, end] out of a media file.
  * Returns the path of the trimmed file (always inside workDir).
+ * Requires ffmpeg — throws a clear error where it is absent (Vercel).
  */
 export async function applyTrim(opts: TrimOptions): Promise<string> {
+  if (!(await hasFfmpeg())) throw new Error(NO_FFMPEG_MESSAGE)
   const { file, ext, workDir, signal } = opts
   const start = Math.max(0, Math.floor(opts.start))
   const end = Math.max(start + 1, Math.floor(opts.end))
@@ -111,8 +139,97 @@ export interface Id3Options {
   deadlineAt?: number
 }
 
+/* ---------------- pure-JS ID3v2.3 writer (no ffmpeg, no deps) ---------------- */
+
+/** Syncsafe integer — ID3v2 size encoding (4×7 bits). */
+function syncsafe(n: number): Buffer {
+  return Buffer.from([(n >>> 21) & 0x7f, (n >>> 14) & 0x7f, (n >>> 7) & 0x7f, n & 0x7f])
+}
+
+/** Text frame, ID3v2.3 encoding 1 (UTF-16LE with BOM) — Arabic-safe. */
+function utf16Frame(id: string, text: string): Buffer {
+  const body = Buffer.concat([
+    Buffer.from([0x01]),
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from(text, 'utf16le'),
+    Buffer.from([0x00, 0x00]),
+  ])
+  return Buffer.concat([Buffer.from(id, 'ascii'), syncsafe(body.length), Buffer.alloc(2), body])
+}
+
+/** APIC frame — attached picture (front cover), JPEG bytes. */
+function apicFrame(cover: Buffer): Buffer {
+  const body = Buffer.concat([
+    Buffer.from([0x00]), // ISO-8859-1 description encoding
+    Buffer.from('image/jpeg\u0000', 'latin1'),
+    Buffer.from([0x03]), // picture type: front cover
+    Buffer.from([0x00]), // empty description
+    cover,
+  ])
+  return Buffer.concat([Buffer.from('APIC', 'ascii'), syncsafe(body.length), Buffer.alloc(2), body])
+}
+
+/** Strip an existing ID3v2 tag (any 2.x/3.x/4.x) so ours replaces it. */
+function stripExistingId3(audio: Buffer): Buffer {
+  if (audio.length > 10 && audio.toString('ascii', 0, 3) === 'ID3') {
+    const size = ((audio[6]! & 0x7f) << 21) | ((audio[7]! & 0x7f) << 14) | ((audio[8]! & 0x7f) << 7) | (audio[9]! & 0x7f)
+    const footer = (audio[5]! & 0x10) !== 0 ? 10 : 0
+    const start = 10 + size + footer
+    if (start > 0 && start < audio.length) return audio.subarray(start)
+  }
+  return audio
+}
+
+/**
+ * Prepend a fresh ID3v2.3 tag (title/artist/album + cover) to MP3 bytes.
+ * Pure Buffer math — works everywhere ffmpeg cannot (Vercel serverless).
+ */
+export function embedId3Buffer(
+  audio: Buffer,
+  opts: { title: string; artist?: string | null; cover?: Buffer | null }
+): Buffer {
+  const frames = [
+    utf16Frame('TIT2', opts.title.slice(0, 200)),
+    utf16Frame('TPE1', (opts.artist || BRAND).slice(0, 120)),
+    utf16Frame('TALB', BRAND),
+    utf16Frame('TENC', BRAND),
+    ...(opts.cover && opts.cover.length > 128 ? [apicFrame(opts.cover)] : []),
+  ]
+  const tag = Buffer.concat(frames)
+  const header = Buffer.concat([
+    Buffer.from('ID3', 'ascii'),
+    Buffer.from([0x03, 0x00, 0x00]), // v2.3, no flags
+    syncsafe(tag.length),
+  ])
+  return Buffer.concat([header, tag, stripExistingId3(audio)])
+}
+
 /**
  * Embed ID3v2 title/artist + attached cover art into an MP3.
+ * ffmpeg path (container rewrite, no audio re-encode) when available;
+ * pure-JS writer everywhere else — metadata is a nicety, never fatal.
+ */
+export async function embedId3Smart(opts: Id3Options): Promise<string> {
+  if (await hasFfmpeg()) {
+    try {
+      return await embedId3(opts)
+    } catch {
+      /* fall through to the pure-JS writer */
+    }
+  }
+  const cover = opts.cover && fs.existsSync(opts.cover) ? fs.readFileSync(opts.cover) : null
+  const tagged = embedId3Buffer(fs.readFileSync(opts.file), {
+    title: opts.title,
+    artist: opts.artist,
+    cover,
+  })
+  const out = path.join(opts.workDir, 'tagged-js.mp3')
+  fs.writeFileSync(out, tagged)
+  return out
+}
+
+/**
+ * Embed ID3v2 title/artist + attached cover art into an MP3 via ffmpeg.
  * Returns the new file path (container rewrite, no audio re-encode).
  */
 export async function embedId3(opts: Id3Options): Promise<string> {
@@ -178,8 +295,10 @@ export interface Mp4TagOptions {
  * Embed title/artist/comment metadata into an MP4 (iTunes-style atoms)
  * via a stream-copy remux with faststart. No re-encode, near-instant.
  * Returns the new file path, or the original on any failure.
+ * Requires ffmpeg — silently skipped where it is absent (Vercel).
  */
 export async function embedMp4Tags(opts: Mp4TagOptions): Promise<string> {
+  if (!(await hasFfmpeg())) return opts.file
   const { file, title, artist, workDir, signal } = opts
   const out = path.join(workDir, 'tagged.mp4')
   const budget = ffmpegBudget(opts.deadlineAt)
@@ -247,6 +366,7 @@ export async function downloadCover(
  *  the platform limit (e.g. ytmp3.gl always returns its default
  *  720p MP4 regardless of the requested quality), re-encode it
  *  locally with ffmpeg at a computed bitrate so it fits.
+ *  Requires ffmpeg — throws a clear error where it is absent.
  * ============================================================ */
 
 export interface CompressToFitOptions {
@@ -263,6 +383,7 @@ export interface CompressToFitOptions {
 
 /** Read the exact duration (seconds) of a media file via ffprobe. */
 async function probeDuration(file: string): Promise<number> {
+  if (!(await hasFfmpeg())) return 0
   try {
     const { stdout } = await run(
       'ffprobe',
@@ -287,6 +408,9 @@ function fmtKBps(bitsPerSecond: number): string {
  * bitrate cannot fit the limit.
  */
 export async function compressToFit(opts: CompressToFitOptions): Promise<string> {
+  if (!(await hasFfmpeg())) {
+    throw new Error('لا يمكن إعادة الضغط على هذا الخادم (يتطلب ffmpeg) — اختر جودة أقل أو صيغة MP3.')
+  }
   const { file, ext, maxBytes, workDir, signal } = opts
   const duration = await probeDuration(file)
   if (duration <= 0) {

@@ -2,35 +2,31 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
-import { uploadCatbox, probeCatboxObject, catboxFile } from './catbox'
-import { BRAND, CATBOX_USERHASH, MAX_FILE_BYTES, MEDIA_DIR, type MediaExt } from './brand'
+import { probeOnlyFilesObject, uploadOnlyFiles, onlyFilesShortUrl } from './onlyfiles'
+import { BRAND, MAX_FILE_BYTES, MEDIA_DIR, type MediaExt } from './brand'
 
 /* ============================================================================
- *  Media file persistence — v5.4 (owner's directive: Catbox ONLY, no Blob).
+ *  Media file persistence — v6 (OnlyFiles ONLY on the server).
  *
- *  THE LADDER (exactly two rungs):
- *    1. Catbox — the ONLY durable home for media files. The upload is
- *       streamed (never buffered in RAM), retried up to 3 times with
- *       backoff and a budget-aware timeout so LARGE FILES (tens of MB)
- *       can use the whole remaining request time instead of a fixed
- *       120s cutoff, and verified byte-real after landing.
- *    2. Local disk under MEDIA_DIR — OFF-Vercel only (dev / self-host,
- *       where the disk actually persists). On Vercel, a Catbox failure
- *       after all retries FAILS the conversion with a clear Arabic
- *       message — the v5.2 class of "dead L-links" (ephemeral lambda
- *       disk dying with the instance → 404 later) never comes back.
+ *  THE LADDER:
+ *    1. OnlyFiles — the ONLY durable home for media on Vercel (Catbox is
+ *       gone: it hard-blocks datacentre IPs incl. Vercel/AWS — see
+ *       onlyfiles.ts). Uploads are budget-aware, retried 3× with backoff,
+ *       and Range-verified after landing (the /dl/ token must really serve
+ *       the bytes before we hand the user a link).
+ *    2. Local disk under MEDIA_DIR — OFF-Vercel only (dev / self-host).
+ *       On Vercel a final OnlyFiles failure THROWS with a clear Arabic
+ *       message — the v5.2 class of "dead L-links" never comes back.
  *
- *  NUMBERS (records / history / settings) live in records.ts — a single
- *  JSON document on the owner's Catbox account (album-indexed). Media FILES
- *  never touch any other storage either (owner's explicit design, restated
- *  as "التخزين بشكل كامل يكون على Catbox" — v5.4).
+ *  NUMBERS (records / history / settings) live in records.ts on Vercel
+ *  Blob. Media FILES never touch any other storage.
  * ============================================================================ */
 
 export interface StoredMedia {
   fileKey: string
   ext: MediaExt
-  storage: 'catbox' | 'local'
-  remoteUrl?: string
+  storage: 'onlyfiles' | 'local'
+  remotePageUrl?: string
   localPath?: string
   sizeBytes: number
 }
@@ -38,22 +34,23 @@ export interface StoredMedia {
 export interface BrandedFile {
   id: string
   ext: MediaExt
-  storage: 'catbox' | 'local'
+  storage: 'onlyfiles' | 'local'
   url: string
-  /** Local mirror path (for catbox files mirrored on disk). */
+  /** Local mirror path (for warm same-instance replays). */
   localPath?: string
 }
 
-/** Local-disk files (dev/self-host legacy keys). */
+/** Local-disk files (dev/self-host legacy keys) — L + 16 hex chars. */
+const LOCAL_KEY_RE = /^L[0-9a-f]{16}$/
 const LOCAL_PREFIX = 'L'
-/** Catbox files are mirrored locally under this prefix so playback survives upstream flakiness. */
+/** OnlyFiles files mirrored locally under this prefix (same-instance warmth). */
 const MIRROR_PREFIX = 'C'
 
 function mirrorPath(key: string, ext: MediaExt): string {
   return path.join(MEDIA_DIR, `${MIRROR_PREFIX}${key}.${ext}`)
 }
 
-/** Best-effort local mirror of an uploaded catbox file (never fails the pipeline). */
+/** Best-effort local mirror of an uploaded file (never fails the pipeline). */
 function mirrorLocally(srcFile: string, key: string, ext: MediaExt): string | null {
   try {
     fs.mkdirSync(MEDIA_DIR, { recursive: true })
@@ -73,32 +70,30 @@ export function brandedPathForKey(fileKey: string, ext: MediaExt): string {
 
 /**
  * Resolve a public /e/:filename back to a media source.
- * Catbox keys are opaque and STATELESS — https://files.catbox.moe/{key}.{ext}
- * works forever without any database. Local keys (L…) map to files under
- * MEDIA_DIR. Catbox files with a warm local mirror (C…) stream from disk.
+ *  - `L`+16-hex keys map to files under MEDIA_DIR (dev/self-host).
+ *  - EVERYTHING else is an OnlyFiles id (stateless: short URL → page → dl).
  */
 export function resolveBrandedFile(filename: string): BrandedFile | null {
   if (typeof filename !== 'string') return null
   const match = new RegExp(`^${BRAND}-([A-Za-z0-9_-]{1,128})\\.(mp3|mp4)$`).exec(filename)
   if (!match) return null
   const [, key, ext] = match
-  if (key.startsWith(LOCAL_PREFIX) && key.length > LOCAL_PREFIX.length) {
+  if (LOCAL_KEY_RE.test(key)) {
     const localPath = path.join(MEDIA_DIR, `${key}.${ext}`)
     if (fs.existsSync(localPath)) {
       return { id: key, ext: ext as MediaExt, storage: 'local', url: localPath }
     }
     return null
   }
-  // Catbox key — prefer serving from the local mirror when it exists (instant
-  // + reliable), otherwise proxy/redirect from the remote storage. Mirrors are
-  // named C{key}.{ext}; the public URL carries the bare catbox id, so probe by
-  // existence — not by key prefix.
-  const catboxUrl = `https://files.catbox.moe/${key}.${ext}`
-  const mirrored = mirrorPath(key, ext as MediaExt)
-  if (fs.existsSync(mirrored)) {
-    return { id: key, ext: ext as MediaExt, storage: 'catbox', url: catboxUrl, localPath: mirrored }
+  const id = key
+  const mirrored = mirrorPath(id, ext as MediaExt)
+  return {
+    id,
+    ext: ext as MediaExt,
+    storage: 'onlyfiles',
+    url: onlyFilesShortUrl(id),
+    ...(fs.existsSync(mirrored) ? { localPath: mirrored } : {}),
   }
-  return { id: key, ext: ext as MediaExt, storage: 'catbox', url: catboxUrl }
 }
 
 function magicBytesValid(head: Buffer, ext: MediaExt): boolean {
@@ -129,20 +124,16 @@ export interface StorageProgressNote {
   en: string
 }
 
-/** Catbox upload attempts — transient ISP/undici flakiness is documented
- * upstream, and the owner's live deployment (v5.2) lost a 25MB file to a
- * SINGLE-attempt failure. Four attempts + growing backoff ride out brief
- * catbox bad-windows instead of handing back a dead link. */
-const CATBOX_ATTEMPTS = 4
-/** Never spend more than this on a single upload attempt (seconds of network). */
-const CATBOX_ATTEMPT_CAP_MS = 170_000
+/** OnlyFiles upload attempts — 3 tries ride out brief bad-windows. */
+const UPLOAD_ATTEMPTS = 3
+/** Never spend more than this on a single upload attempt. */
+const UPLOAD_ATTEMPT_CAP_MS = 120_000
 
 /**
- * Persist the converted file — Catbox only (v5.4).
- * Retries with backoff; each attempt gets a budget-aware timeout so large
- * files can actually finish inside the request deadline. On Vercel a final
- * failure THROWS (no ephemeral-disk dead links); off-Vercel the local disk
- * remains the dev/self-host fallback where it is genuinely durable.
+ * Persist the converted file — OnlyFiles (v6).
+ * Budget-aware retries; the upload is Range-verified before being trusted.
+ * On Vercel a final failure THROWS (no dead links); off-Vercel the local
+ * disk remains the dev/self-host fallback where it is genuinely durable.
  */
 export async function saveMedia(
   file: string,
@@ -150,6 +141,7 @@ export async function saveMedia(
   opts: {
     deadlineAt: number
     signal?: AbortSignal
+    displayName?: string
     onProgress?: (stage: string, note?: StorageProgressNote) => void
   }
 ): Promise<StoredMedia> {
@@ -158,68 +150,67 @@ export async function saveMedia(
   const sizeMB = (sizeBytes / 1048576).toFixed(1)
 
   let lastError = ''
-  for (let attempt = 1; attempt <= CATBOX_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= UPLOAD_ATTEMPTS; attempt++) {
     if (opts.signal?.aborted) throw new Error('أُلغِيَ التحويل بعد إغلاق الطلب.')
     const remaining = Math.max(opts.deadlineAt - Date.now(), 8_000)
-    const budget = Math.min(remaining, CATBOX_ATTEMPT_CAP_MS)
+    const budget = Math.min(remaining, UPLOAD_ATTEMPT_CAP_MS)
     try {
       onProgress('upload', {
         message:
           attempt === 1
-            ? `رفع الملف إلى التخزين الدائم Catbox (${sizeMB}MB)...`
-            : `إعادة محاولة الرفع إلى Catbox (${attempt}/${CATBOX_ATTEMPTS})...`,
+            ? `رفع الملف إلى التخزين السحابي (${sizeMB}MB)...`
+            : `إعادة محاولة الرفع (${attempt}/${UPLOAD_ATTEMPTS})...`,
         en:
           attempt === 1
-            ? `Uploading the file to permanent Catbox storage (${sizeMB}MB)...`
-            : `Retrying the Catbox upload (${attempt}/${CATBOX_ATTEMPTS})...`,
+            ? `Uploading the file to cloud storage (${sizeMB}MB)...`
+            : `Retrying the upload (${attempt}/${UPLOAD_ATTEMPTS})...`,
       })
-      const saved = await uploadCatbox(file, {
-        userhash: CATBOX_USERHASH,
-        maxBytes: MAX_FILE_BYTES,
+      const saved = await uploadOnlyFiles(file, {
+        displayName: opts.displayName,
         timeoutMs: budget,
         signal: opts.signal,
       })
       onProgress('verify')
       let check
-      for (let i = 0; i < 3; i++) {
-        check = await probeCatboxObject(saved.url, ext, {
-          timeoutMs: 15_000,
-          signal: opts.signal,
-        })
-        if (check.ok) {
-          // Keep a local mirror so playback never depends on catbox availability.
-          mirrorLocally(file, saved.id, ext)
-          return { fileKey: saved.id, ext, storage: 'catbox', remoteUrl: saved.url, sizeBytes }
-        }
-        if (i < 2) await new Promise((r) => setTimeout(r, Math.min((i + 1) * 1000, 3000)))
+      for (let i = 0; i < 2; i++) {
+        check = await probeOnlyFilesObject(saved.id, ext, { signal: opts.signal })
+        if (check.ok) break
+        if (i < 1) await new Promise((r) => setTimeout(r, 1_000))
       }
-      throw new Error(`لم تُتح قراءة الملف المرفوع من Catbox (HTTP ${check?.status ?? 'غير متاح'}).`)
+      if (!check?.ok) {
+        throw new Error(`لم تُتح قراءة الملف المرفوع (HTTP ${check?.status ?? 'غير متاح'}).`)
+      }
+      // Keep a warm local mirror so same-instance replays hit the disk.
+      mirrorLocally(file, saved.id, ext)
+      return {
+        fileKey: saved.id,
+        ext,
+        storage: 'onlyfiles',
+        remotePageUrl: saved.pageUrl,
+        sizeBytes,
+      }
     } catch (err) {
       if (opts.signal?.aborted) throw new Error('أُلغِيَ التحويل بعد إغلاق الطلب.')
       lastError = String((err as Error).message || err)
-      console.warn(`[storage] Catbox attempt ${attempt}/${CATBOX_ATTEMPTS} failed:`, lastError.slice(0, 200))
-      if (attempt < CATBOX_ATTEMPTS) {
-        /* Backoff (2s · 4s · 6s) — a FRESH connection on the next attempt
-         * works around the documented dead keep-alive socket stalls, and
-         * the growing gap rides out short catbox bad-windows. Re-uploading
-         * identical bytes is safe: Catbox content-dedupes to the same key. */
-        await new Promise((r) => setTimeout(r, 2000 * attempt))
+      console.warn(`[storage] upload attempt ${attempt}/${UPLOAD_ATTEMPTS} failed:`, lastError.slice(0, 200))
+      if (attempt < UPLOAD_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 2_000 * attempt))
       }
     }
   }
 
-  /* On Vercel there is no durable disk: fail LOUDLY instead of handing the
-   * user a link that dies with the instance (the v5.2 dead-link bug). */
+  /* On Vercel there is no durable disk: fail LOUDLY instead of handing
+   * the user a link that dies with the instance (the v5.2 dead-link bug). */
   if (process.env.VERCEL) {
     throw new Error(
-      `تعذّر الحفظ في التخزين الخارجي Catbox بعد ${CATBOX_ATTEMPTS} محاولات — اضغط «تحويل» مرة أخرى وستنجح عادةً. (${lastError.slice(0, 120)})`
+      `تعذّر الحفظ في التخزين السحابي بعد ${UPLOAD_ATTEMPTS} محاولات — اضغط «تحويل» مرة أخرى وستنجح عادةً. (${lastError.slice(0, 120)})`
     )
   }
 
   // Local fallback — dev / self-host (persistent disk there).
   onProgress('store', {
-    message: 'تعذّر الوصول للتخزين الخارجي — حفظ محلي مؤقت (وضع التطوير)...',
-    en: 'External storage unreachable — saving locally (dev mode)...',
+    message: 'تعذّر الوصول للتخزين السحابي — حفظ محلي مؤقت (وضع التطوير)...',
+    en: 'Cloud storage unreachable — saving locally (dev mode)...',
   })
   fs.mkdirSync(MEDIA_DIR, { recursive: true })
   const key = `${LOCAL_PREFIX}${crypto.randomBytes(8).toString('hex')}`
@@ -233,5 +224,3 @@ export function localFileStream(localPath: string, range?: { start: number; end:
   const stream = fs.createReadStream(localPath, range)
   return Readable.toWeb(stream) as ReadableStream<Uint8Array>
 }
-
-export { catboxFile }

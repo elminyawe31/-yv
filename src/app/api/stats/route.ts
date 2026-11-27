@@ -15,11 +15,11 @@ const ENGINE_LABELS: Record<string, string> = {
 }
 
 /** Public aggregate stats for the hero counters + insights charts.
- *  Reads the durable store (Catbox records / SQLite / memory) so the numbers
+ *  Reads the durable store (Blob records / SQLite / memory) so the numbers
  *  survive cold starts and are shared by every serverless instance.
- *  Edge-cached 30s (s-maxage) — repeat polls from hero + insights + admin
+ *  Edge-cached 5min (s-maxage) — repeat polls from hero + insights + admin
  *  are absorbed by the CDN instead of waking the function each time. */
-const STATS_CACHE = 'public, s-maxage=30, stale-while-revalidate=120'
+const STATS_CACHE = 'public, s-maxage=300, stale-while-revalidate=600'
 
 export async function GET() {
   try {

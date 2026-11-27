@@ -20,8 +20,8 @@ interface SolverResponse {
   default: string
   vercel: boolean
   /** Active durable-store mode — tells the panel how long a save lasts. */
-  store: 'catbox' | 'sqlite' | 'memory'
-  /** True when saves survive cold starts (Catbox records / local SQLite). */
+  store: 'blob' | 'sqlite' | 'memory'
+  /** True when saves survive cold starts (Blob records / local SQLite). */
   durable: boolean
 }
 
@@ -45,7 +45,7 @@ async function snapshot(): Promise<SolverResponse> {
     default: DEFAULT_SOLVER_URL,
     vercel: !!process.env.VERCEL,
     store,
-    durable: store === 'catbox' || store === 'sqlite',
+    durable: store === 'blob' || store === 'sqlite',
   }
 }
 

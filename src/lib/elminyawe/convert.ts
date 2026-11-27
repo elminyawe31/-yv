@@ -3,7 +3,7 @@ import path from 'node:path'
 import { saveMedia, brandedPathForKey } from './storage'
 import { BRAND, CONVERSION_DEADLINE_MS, HOBBY_TIMEOUT_MESSAGE, MAX_FILE_MB, QUALITY_CHOICES, type MediaExt } from './brand'
 import { providerChain, makeWorkDir, cleanupWorkDir } from './providers'
-import { applyTrim, embedId3, embedMp4Tags, downloadCover, type TrimRange } from './postprocess'
+import { applyTrim, embedId3Smart, embedMp4Tags, downloadCover, type TrimRange } from './postprocess'
 import type { ParsedVideo } from './youtube'
 import type { DownloadProvider } from './providers'
 
@@ -43,7 +43,7 @@ export interface ConversionResult {
   quality: string
   engine: string
   engineLabel: string
-  storage: 'catbox' | 'local' | 'blob'
+  storage: 'onlyfiles' | 'local'
   fileKey: string
   directPath: string
   directUrl: string
@@ -120,7 +120,12 @@ export function publicError(err: unknown, lang: 'ar' | 'en' = 'ar'): string {
       ? 'No conversion engines are currently available. Please try again later.'
       : 'لا توجد محركات تحويل متاحة حاليًا على الخادم. حاول لاحقًا.'
   }
-  if (/HTTP 412|Invalid uploader/.test(raw)) {
+  if (/الحد اليومي|daily safety cap/i.test(raw)) {
+    return isEn
+      ? 'The site reached its daily safety cap — try again tomorrow.'
+      : 'تم الوصول للحد اليومي للموقع لحماية الخدمة — حاول غدًا.'
+  }
+  if (/HTTP 412|Invalid uploader/i.test(raw)) {
     return isEn
       ? 'Could not store the file — please try again.'
       : 'تعذّر تخزين الملف الناتج — أعد المحاولة.'
@@ -241,7 +246,8 @@ export async function convert(params: ConvertParams): Promise<ConversionResult> 
 
     const outcome = await acquireMedia(params, deadlineAt, workDir)
 
-    /* ---- Optional clip trimming (user-selected range) ---- */
+    /* ---- Optional clip trimming (user-selected range) — needs ffmpeg;
+     * on serverless it fails fast and the full file is delivered. ---- */
     let file = outcome.file
     let title = outcome.title
     if (
@@ -271,26 +277,27 @@ export async function convert(params: ConvertParams): Promise<ConversionResult> 
       } catch (err) {
         emit({
           stage: 'error',
-          message: `تعذر القص المطلوب — سيُسلّم الملف كاملًا: ${String((err as Error).message).slice(0, 80)}`,
+          message: `تعذر القص المطلوب — سيُسلّم الملف كاملًا (${String((err as Error).message).slice(0, 80)})`,
           en: 'Trimming failed — the full file will be delivered instead.',
         })
       }
     }
 
-    /* ---- MP3: embed ID3 title/artist + YouTube cover art ---- */
+    /* ---- MP3: embed ID3 title/artist + YouTube cover art (ffmpeg when
+     * available, pure-JS writer on Vercel — the tags now really land). ---- */
     if (ext === 'mp3') {
       remainingTime(deadlineAt, signal)
       emit({ stage: 'store', message: 'تضمين بيانات العنوان والغلاف في MP3...', en: 'Embedding title and cover art into the MP3...' })
       try {
         const cover = await downloadCover(video.id, workDir, signal)
-        file = await embedId3({ file, title, artist: params.artist, cover, workDir, signal, deadlineAt })
+        file = await embedId3Smart({ file, title, artist: params.artist, cover, workDir, signal, deadlineAt })
         emit({ stage: 'store', message: 'تم تضمين البيانات والغلاف.', en: 'Metadata and cover art embedded.' })
       } catch {
         /* metadata is a nicety — never fail the conversion for it */
       }
     }
 
-    /* ---- MP4: embed title/artist metadata (stream-copy remux) ---- */
+    /* ---- MP4: embed title/artist metadata (stream-copy remux; ffmpeg only) ---- */
     if (ext === 'mp4') {
       remainingTime(deadlineAt, signal)
       emit({ stage: 'store', message: 'تضمين بيانات العنوان في MP4...', en: 'Embedding title metadata into the MP4...' })
@@ -307,6 +314,7 @@ export async function convert(params: ConvertParams): Promise<ConversionResult> 
     const stored = await saveMedia(file, ext, {
       deadlineAt,
       signal,
+      displayName: title,
       onProgress: (stage, note) =>
         emit({
           stage: stage as ConversionEvent['stage'],
