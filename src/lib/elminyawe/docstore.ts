@@ -69,24 +69,36 @@ function blobObjectUrl(pathname: string): string {
  * null = object missing (fresh/bootstrap state). Throws on auth/network. */
 export async function readBlobText(pathname: string): Promise<string | null> {
   if (!blobConfigured()) throw new Error('BLOB_READ_WRITE_TOKEN غير مضبوط.')
-  /* Access mode mirrors the winning PUT shape: public stores answer 404 to
-   * Bearer-authed GETs even for existing objects; private stores 403 the
-   * auth-less ones. Unknown mode → try auth-less first, then authed. */
-  const shape = g2.__elminyawePutShape || ''
-  const mode = shape.endsWith('-pub') ? 'pub' : shape.endsWith('-priv') ? 'priv' : g2.__elminyaweReadMode
-  const attempt = async (withAuth: boolean) =>
-    await fetch(blobObjectUrl(pathname), {
-      headers: withAuth ? { authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` } : {},
-      cache: 'no-store',
-      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-    })
-  const order: boolean[] = mode === 'pub' ? [false] : mode === 'priv' ? [true] : [false, true]
+  /* Object hosts differ by store access mode: PUBLIC stores serve at
+   * {id}.public.blob... while PRIVATE stores serve at {id}.private.blob...
+   * (confirmed via the REST PUT response url, 2026-11-29). Reading the wrong
+   * host answers 404 even for existing objects, so try public auth-less →
+   * public authed → private authed, then the REST API as a last resort.
+   * The winning host is cached per instance. */
+  const id = blobStoreId()
+  if (!id) throw new Error('لا يمكن اشتقاق معرّف مخزن Blob.')
+  const token = process.env.BLOB_READ_WRITE_TOKEN || ''
+  const candidates: Array<{ url: string; auth: boolean }> = []
+  const cachedHost = g2.__elminyaweReadHost
+  if (cachedHost) {
+    candidates.push({ url: `https://${cachedHost}/${pathname}`, auth: g2.__elminyaweReadMode !== 'pub' })
+  } else {
+    candidates.push(
+      { url: `https://${id}.public.blob.vercel-storage.com/${pathname}`, auth: false },
+      { url: `https://${id}.public.blob.vercel-storage.com/${pathname}`, auth: true },
+      { url: `https://${id}.private.blob.vercel-storage.com/${pathname}`, auth: true },
+    )
+  }
   let lastStatus = 0
   /* A fresh write can race the object host's propagation — retry 404s a
    * couple of times before declaring the object missing. */
   for (let round = 0; round < 3; round++) {
-    for (const withAuth of order) {
-      const res = await attempt(withAuth)
+    for (const cand of candidates) {
+      const res = await fetch(cand.url, {
+        headers: cand.auth ? { authorization: `Bearer ${token}` } : {},
+        cache: 'no-store',
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      })
       if (res.status === 404) {
         if (round < 2) {
           await new Promise((s) => setTimeout(s, 400))
@@ -96,7 +108,8 @@ export async function readBlobText(pathname: string): Promise<string | null> {
         break
       }
       if (res.ok) {
-        g2.__elminyaweReadMode = withAuth ? 'priv' : 'pub'
+        g2.__elminyaweReadHost = new URL(cand.url).host
+        g2.__elminyaweReadMode = cand.auth ? 'priv' : 'pub'
         return await res.text()
       }
       lastStatus = res.status
@@ -106,17 +119,13 @@ export async function readBlobText(pathname: string): Promise<string | null> {
     if (lastStatus !== 404) break
   }
   if (lastStatus === 404) {
-    /* Origin-side read through the REST API — the object host can 404 while
-     * the API still finds the object (private stores, propagation gaps). */
+    /* Origin-side read through the REST API — last resort before null. */
     const res = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
-      headers: authHeaders(blobStoreId()),
+      headers: authHeaders(id),
       cache: 'no-store',
       signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     })
-    if (res.ok) {
-      g2.__elminyaweReadMode = 'priv'
-      return await res.text()
-    }
+    if (res.ok) return await res.text()
     await res.body?.cancel().catch(() => {})
     return null
   }
@@ -202,6 +211,7 @@ const putShapes: PutShape[] = [
 const g2 = globalThis as unknown as {
   __elminyawePutShape?: string
   __elminyaweReadMode?: 'pub' | 'priv'
+  __elminyaweReadHost?: string
   __elminyaweLastWriteUrl?: string
   __elminyaweWriteStatus?: { attempted: boolean; ok: boolean | null; error?: string; shape?: string }
 }
