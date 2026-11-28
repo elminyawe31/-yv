@@ -143,44 +143,66 @@ export async function writeVisibilityProbe(): Promise<unknown> {
   const id = blobStoreId()
   if (!id) return { error: 'no store id' }
   const token = process.env.BLOB_READ_WRITE_TOKEN || ''
-  const pn = `elminyawe/probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
-  const payload = JSON.stringify({ probe: Date.now(), marker: Math.random().toString(36).slice(2, 10) })
-  const out: Record<string, unknown> = { requestedPathname: pn }
-  try {
-    const put = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pn)}`, {
+  const base = `https://${id}.private.blob.vercel-storage.com/`
+  const out: Record<string, unknown> = {}
+  const privatePut = async (pn: string, body: string, noSuffix: boolean) =>
+    await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pn)}`, {
       method: 'PUT',
-      headers: { ...authHeaders(id), 'x-content-type': 'application/json' },
-      body: payload,
+      headers: {
+        ...authHeaders(id),
+        'x-vercel-blob-access': 'private',
+        'x-content-type': 'application/json',
+        ...(noSuffix ? { 'x-add-random-suffix': '0', 'x-allow-overwrite': '1' } : {}),
+      },
+      body,
       signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
     })
-    const putJson = (await put.json().catch(() => null)) as { url?: string; pathname?: string } | null
-    out.putStatus = put.status
-    out.putResponse = putJson
-    const url = putJson?.url
-    if (url) {
-      const res = await fetch(url, {
-        headers: { authorization: `Bearer ${token}` },
-        cache: 'no-store',
-        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-      })
-      out.readStatus = res.status
-      out.readCache = res.headers.get('x-vercel-cache')
-      out.readCacheControl = res.headers.get('cache-control')
-      out.readAge = res.headers.get('age')
-      const text = await res.text()
-      out.readMatches = text === payload
-      out.readBodyPrefix = text.slice(0, 120)
-    }
-    /* cleanup via the delete API */
+  const readUrl = async (url: string) => {
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${token}` },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    })
+    const text = await res.text()
+    return { status: res.status, cache: res.headers.get('x-vercel-cache'), body: text.slice(0, 140), matches: text.startsWith('ELMINYAWE-PROBE') }
+  }
+
+  try {
+    /* 1) unique path + default random suffix → is the canonical URL immediately fresh? */
+    const pn1 = `elminyawe/probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
+    const p1 = await privatePut(pn1, 'ELMINYAWE-PROBE-ONE', false)
+    const j1 = (await p1.json().catch(() => null)) as { url?: string; pathname?: string } | null
+    out.exp1 = { putStatus: p1.status, canonicalPathname: j1?.pathname, ...(j1?.url ? await readUrl(j1.url) : {}) }
+
+    /* 2) unique path + suffix suppressed → does x-add-random-suffix:0 work? */
+    const pn2 = `elminyawe/probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
+    const p2 = await privatePut(pn2, 'ELMINYAWE-PROBE-TWO', true)
+    const j2 = (await p2.json().catch(() => null)) as { url?: string; pathname?: string } | null
+    out.exp2 = { putStatus: p2.status, canonicalPathname: j2?.pathname, ...(j2?.url ? await readUrl(j2.url) : {}) }
+
+    /* 3) overwrite cycle on one path: A → read → B → read (freshness) */
+    const pn3 = `elminyawe/probe-ow-${Date.now()}.json`
+    const url3 = `https://${id}.private.blob.vercel-storage.com/${pn3}`
+    await privatePut(pn3, 'ELMINYAWE-PROBE-A', true)
+    const rA = await readUrl(url3)
+    await privatePut(pn3, 'ELMINYAWE-PROBE-B', true)
+    const rB = await readUrl(url3)
+    out.exp3 = { afterA: rA, afterB: rB, overwriteVisible: rB.matches && String(rB.body).includes('PROBE-B') }
+
+    /* 4) the fixed records doc: cache state + first bytes */
+    const rr = await readUrl(`${base}elminyawe/records.json`)
+    out.recordsDoc = { pathname: 'elminyawe/records.json', ...rr }
+
+    /* cleanup */
     const del = await fetch(`${BLOB_API}/delete`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-vercel-blob-store-id': id },
-      body: JSON.stringify({ urls: [putJson?.url || `https://${id}.private.blob.vercel-storage.com/${pn}`] }),
+      body: JSON.stringify({ urls: [pn1, pn2, pn3].map((p) => `https://${id}.private.blob.vercel-storage.com/${p}`) }),
       signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
     })
     out.deleteStatus = del.status
   } catch (err) {
-    out.error = String((err as Error)?.message || err).slice(0, 160)
+    out.error = String((err as Error)?.message || err).slice(0, 200)
   }
   return out
 }
