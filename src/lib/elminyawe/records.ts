@@ -910,7 +910,14 @@ export function storeModeInfo() {
 }
 
 /** Probe the ACTIVE store (never a raw Prisma call) — used by /api/health. */
-export async function storeHealth(): Promise<{ mode: StoreMode; ok: boolean }> {
+let lastHealthError: string | undefined
+
+/** Last storeHealth failure detail (diagnostics — the storage test shows it). */
+export function lastHealthProbeError(): string | undefined {
+  return lastHealthError
+}
+
+export async function storeHealth(): Promise<{ mode: StoreMode; ok: boolean; error?: string }> {
   const mode = storeMode()
   if (mode === 'memory') return { mode, ok: true }
   if (mode === 'blob') {
@@ -918,9 +925,11 @@ export async function storeHealth(): Promise<{ mode: StoreMode; ok: boolean }> {
       /* readDocText answers null for a missing doc (fine) and throws on
        * network/auth failures (not fine) — that distinction is the probe. */
       await readDocText()
+      lastHealthError = undefined
       return { mode, ok: true }
-    } catch {
-      return { mode, ok: false }
+    } catch (err) {
+      lastHealthError = String((err as Error)?.message || err).slice(0, 160)
+      return { mode, ok: false, error: lastHealthError }
     }
   }
   try {
@@ -1086,7 +1095,7 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
     /* 5+6) health + count. */
     t0 = Date.now()
     const health = await storeHealth()
-    steps.push({ name: 'health', ok: health.ok, ms: Date.now() - t0 })
+    steps.push({ name: 'health', ok: health.ok, ms: Date.now() - t0, ...(health.ok ? {} : { error: health.error }) })
     t0 = Date.now()
     let total: number | null = null
     try {
