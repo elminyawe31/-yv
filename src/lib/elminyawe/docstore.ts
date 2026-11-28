@@ -90,23 +90,17 @@ export async function readBlobText(pathname: string): Promise<string | null> {
     )
   }
   let lastStatus = 0
-  /* A fresh write can race the object host's propagation — retry 404s a
-   * couple of times before declaring the object missing. */
-  for (let round = 0; round < 3; round++) {
+  /* ANY candidate failure (403 wrong-host, 404 missing, 5xx blip) just means
+   * "try the next candidate" — a private store 403s its public host, and a
+   * fresh write can race propagation. The REST API read is the last resort
+   * and the only place that decides null (missing) vs throw (broken). */
+  for (let round = 0; round < 2; round++) {
     for (const cand of candidates) {
       const res = await fetch(cand.url, {
         headers: cand.auth ? { authorization: `Bearer ${token}` } : {},
         cache: 'no-store',
         signal: AbortSignal.timeout(READ_TIMEOUT_MS),
       })
-      if (res.status === 404) {
-        if (round < 2) {
-          await new Promise((s) => setTimeout(s, 400))
-          continue
-        }
-        lastStatus = 404
-        break
-      }
       if (res.ok) {
         g2.__elminyaweReadHost = new URL(cand.url).host
         g2.__elminyaweReadMode = cand.auth ? 'priv' : 'pub'
@@ -114,21 +108,18 @@ export async function readBlobText(pathname: string): Promise<string | null> {
       }
       lastStatus = res.status
       await res.body?.cancel().catch(() => {})
-      break
     }
-    if (lastStatus !== 404) break
+    if (round === 0) await new Promise((s) => setTimeout(s, 400))
   }
-  if (lastStatus === 404) {
-    /* Origin-side read through the REST API — last resort before null. */
-    const res = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
-      headers: authHeaders(id),
-      cache: 'no-store',
-      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-    })
-    if (res.ok) return await res.text()
-    await res.body?.cancel().catch(() => {})
-    return null
-  }
+  const res = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
+    headers: authHeaders(id),
+    cache: 'no-store',
+    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+  })
+  if (res.ok) return await res.text()
+  lastStatus = res.status || lastStatus
+  await res.body?.cancel().catch(() => {})
+  if (lastStatus === 404) return null
   throw new Error(`Blob read HTTP ${lastStatus}`)
 }
 
