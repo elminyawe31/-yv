@@ -65,6 +65,10 @@ export async function uploadOnlyFiles(
   const body = new Blob([fs.readFileSync(filePath)], { type: ext === 'mp4' ? 'video/mp4' : 'audio/mpeg' })
   const form = new FormData()
   form.append('file', body, name)
+  /* Retention MUST be requested explicitly: the API default is 24h — files
+   * die overnight (verified 2026-11-28: all 27-11 uploads 404'd). The site's
+   * retention menu is 3600/21600/86400/172800/0, where 0 = Forever. */
+  form.append('expire', '0')
 
   const timeout = opts.timeoutMs ?? 120_000
   const res = await fetch(UPLOAD_URL, {
@@ -112,6 +116,10 @@ export function invalidateDlCache(id?: string): void {
   else dlCache.clear()
 }
 
+/** Permanent: the object no longer exists upstream (retention elapsed or
+ * deleted by the host). Distinguishable from transient resolve failures. */
+export class OnlyFilesGoneError extends Error {}
+
 /** Scrape the temp /dl/ token off the file page. Throws when unavailable. */
 async function scrapeDlLink(
   pageUrl: string,
@@ -122,7 +130,10 @@ async function scrapeDlLink(
     cache: 'no-store',
     signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 8_000)]) : AbortSignal.timeout(opts.timeoutMs ?? 8_000),
   })
-  if (!res.ok) throw new Error(`OnlyFiles page HTTP ${res.status}`)
+  if (!res.ok) {
+    if (res.status === 404) throw new OnlyFilesGoneError('OnlyFiles: الملف لم يعد موجودًا.')
+    throw new Error(`OnlyFiles page HTTP ${res.status}`)
+  }
   const html = await res.text()
   const m = html.match(/(?:href|src)="(\/dl\/([^"]+))"/) || html.match(/(dl\/[A-Za-z0-9._%-]+\/[A-Za-z0-9._%-]+\/[^\s"'<>]+)/)
   if (!m) throw new Error('OnlyFiles: لم يُعثر على رابط التحميل المباشر.')

@@ -414,6 +414,31 @@ async function mutateDoc(fn: (current: RecordsDoc) => RecordsDoc | null): Promis
   throw lastErr instanceof Error ? lastErr : new Error('blob records mutation failed')
 }
 
+/** Admin restore (v6.5): merge a JSON backup's history items into the
+ * durable doc — dedup by id, keep the 500-item cap. */
+export async function importAdminRecords(
+  items: Array<Record<string, unknown>>
+): Promise<{ imported: number; skipped: number }> {
+  let imported = 0
+  let skipped = 0
+  await mutateDoc((cur) => {
+    const seen = new Set(cur.history.map((h) => h.id))
+    const merged = [...cur.history]
+    for (const item of items) {
+      const id = String((item as { id?: string }).id || '')
+      if (!id || seen.has(id)) {
+        skipped++
+        continue
+      }
+      seen.add(id)
+      merged.push(item as unknown as ConversionRecord)
+      imported++
+    }
+    return { ...cur, history: merged.slice(-500) }
+  })
+  return { imported, skipped }
+}
+
 /* ---------------------------------------------------------- public API */
 
 export interface UsageInfo {

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { type NextRequest } from 'next/server'
 import { resolveBrandedFile, localFileStream } from '@/lib/elminyawe/storage'
-import { resolveOnlyFilesDirect, invalidateDlCache } from '@/lib/elminyawe/onlyfiles'
+import { resolveOnlyFilesDirect, invalidateDlCache, OnlyFilesGoneError } from '@/lib/elminyawe/onlyfiles'
 import { BRAND, MAX_FILE_BYTES } from '@/lib/elminyawe/brand'
 import { clientKey, rateLimit } from '@/lib/elminyawe/rate-limit'
 
@@ -140,6 +140,14 @@ async function handle(req: NextRequest, fileParam: string) {
     try {
       dlUrl = await resolveOnlyFilesDirect(file.id, file.ext, { signal: req.signal })
     } catch (err) {
+      if (err instanceof OnlyFilesGoneError) {
+        /* Permanent: the bytes exist nowhere else — Vercel never stored media
+         * by design. Be honest about what happened instead of a vague 502. */
+        return new Response(
+          `${BRAND} — انتهت مدة الاحتفاظ بهذا الملف على التخزين الخارجي (روابط ما قبل 2026-11-28). أعد التحويل — الروابط الجديدة دائمة الآن.`,
+          { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }
+        )
+      }
       console.warn('[playback] resolve failed:', String((err as Error).message || err).slice(0, 140), '| key:', file.id)
       return new Response('Media unavailable — أعد المحاولة بعد لحظات', { status: 502 })
     }

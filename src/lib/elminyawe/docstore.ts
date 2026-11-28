@@ -82,15 +82,43 @@ export async function readBlobText(pathname: string): Promise<string | null> {
     })
   const order: boolean[] = mode === 'pub' ? [false] : mode === 'priv' ? [true] : [false, true]
   let lastStatus = 0
-  for (const withAuth of order) {
-    const res = await attempt(withAuth)
-    if (res.status === 404) return null
+  /* A fresh write can race the object host's propagation — retry 404s a
+   * couple of times before declaring the object missing. */
+  for (let round = 0; round < 3; round++) {
+    for (const withAuth of order) {
+      const res = await attempt(withAuth)
+      if (res.status === 404) {
+        if (round < 2) {
+          await new Promise((s) => setTimeout(s, 400))
+          continue
+        }
+        lastStatus = 404
+        break
+      }
+      if (res.ok) {
+        g2.__elminyaweReadMode = withAuth ? 'priv' : 'pub'
+        return await res.text()
+      }
+      lastStatus = res.status
+      await res.body?.cancel().catch(() => {})
+      break
+    }
+    if (lastStatus !== 404) break
+  }
+  if (lastStatus === 404) {
+    /* Origin-side read through the REST API — the object host can 404 while
+     * the API still finds the object (private stores, propagation gaps). */
+    const res = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
+      headers: authHeaders(blobStoreId()),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    })
     if (res.ok) {
-      g2.__elminyaweReadMode = withAuth ? 'priv' : 'pub'
+      g2.__elminyaweReadMode = 'priv'
       return await res.text()
     }
-    lastStatus = res.status
     await res.body?.cancel().catch(() => {})
+    return null
   }
   throw new Error(`Blob read HTTP ${lastStatus}`)
 }
@@ -174,6 +202,7 @@ const putShapes: PutShape[] = [
 const g2 = globalThis as unknown as {
   __elminyawePutShape?: string
   __elminyaweReadMode?: 'pub' | 'priv'
+  __elminyaweLastWriteUrl?: string
   __elminyaweWriteStatus?: { attempted: boolean; ok: boolean | null; error?: string; shape?: string }
 }
 g2.__elminyaweWriteStatus ??= { attempted: false, ok: null }
@@ -181,6 +210,11 @@ g2.__elminyaweWriteStatus ??= { attempted: false, ok: null }
 /** Live write health for /api/health — no extra cost, reflects real writes. */
 export function writeStatus(): { attempted: boolean; ok: boolean | null; error?: string; shape?: string } {
   return g2.__elminyaweWriteStatus!
+}
+
+/** Canonical URL of the most recent successful write (diagnostics). */
+export function lastWriteUrl(): string {
+  return g2.__elminyaweLastWriteUrl || ''
 }
 
 function markWrite(ok: boolean, shape?: string, error?: string): void {
@@ -203,6 +237,8 @@ export async function writeBlobText(pathname: string, text: string): Promise<voi
     try {
       const res = await shape.run(storeId, pathname, text)
       if (res.ok) {
+        const meta = (await res.json().catch(() => null)) as { url?: string; pathname?: string } | null
+        g2.__elminyaweLastWriteUrl = meta?.url || ''
         g2.__elminyawePutShape = shape.name
         markWrite(true, shape.name)
         return
@@ -220,6 +256,8 @@ export async function writeBlobText(pathname: string, text: string): Promise<voi
         await deleteBlobObject(pathname)
         const retry = await shape.run(storeId, pathname, text)
         if (retry.ok) {
+          const meta2 = (await retry.json().catch(() => null)) as { url?: string } | null
+          g2.__elminyaweLastWriteUrl = meta2?.url || ''
           g2.__elminyawePutShape = shape.name
           markWrite(true, shape.name)
           return

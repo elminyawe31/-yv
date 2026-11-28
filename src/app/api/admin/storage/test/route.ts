@@ -4,6 +4,7 @@ import path from 'node:path'
 import { NextResponse, type NextRequest } from 'next/server'
 import { adminOnlyResponse, isAdminRequest } from '@/lib/elminyawe/admin'
 import { storageSelfTest, storeModeInfo } from '@/lib/elminyawe/records'
+import { lastWriteUrl } from '@/lib/elminyawe/docstore'
 import { probeOnlyFilesObject, uploadOnlyFiles } from '@/lib/elminyawe/onlyfiles'
 
 export const dynamic = 'force-dynamic'
@@ -84,6 +85,7 @@ export async function POST(req: NextRequest) {
       storeDomain: self.storeDomain,
       steps: self.steps,
       totalRecords: self.totalRecords,
+      lastWriteUrl: lastWriteUrl(),
     },
   })
 }
