@@ -69,17 +69,30 @@ function blobObjectUrl(pathname: string): string {
  * null = object missing (fresh/bootstrap state). Throws on auth/network. */
 export async function readBlobText(pathname: string): Promise<string | null> {
   if (!blobConfigured()) throw new Error('BLOB_READ_WRITE_TOKEN غير مضبوط.')
-  const res = await fetch(blobObjectUrl(pathname), {
-    headers: { authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-    cache: 'no-store',
-    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-  })
-  if (res.status === 404) return null
-  if (!res.ok) {
+  /* Access mode mirrors the winning PUT shape: public stores answer 404 to
+   * Bearer-authed GETs even for existing objects; private stores 403 the
+   * auth-less ones. Unknown mode → try auth-less first, then authed. */
+  const shape = g2.__elminyawePutShape || ''
+  const mode = shape.endsWith('-pub') ? 'pub' : shape.endsWith('-priv') ? 'priv' : g2.__elminyaweReadMode
+  const attempt = async (withAuth: boolean) =>
+    await fetch(blobObjectUrl(pathname), {
+      headers: withAuth ? { authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` } : {},
+      cache: 'no-store',
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    })
+  const order: boolean[] = mode === 'pub' ? [false] : mode === 'priv' ? [true] : [false, true]
+  let lastStatus = 0
+  for (const withAuth of order) {
+    const res = await attempt(withAuth)
+    if (res.status === 404) return null
+    if (res.ok) {
+      g2.__elminyaweReadMode = withAuth ? 'priv' : 'pub'
+      return await res.text()
+    }
+    lastStatus = res.status
     await res.body?.cancel().catch(() => {})
-    throw new Error(`Blob read HTTP ${res.status}`)
   }
-  return res.text()
+  throw new Error(`Blob read HTTP ${lastStatus}`)
 }
 
 /** Best-effort delete — mirrors the SDK (POST /delete) and NEVER throws. */
@@ -160,6 +173,7 @@ const putShapes: PutShape[] = [
 
 const g2 = globalThis as unknown as {
   __elminyawePutShape?: string
+  __elminyaweReadMode?: 'pub' | 'priv'
   __elminyaweWriteStatus?: { attempted: boolean; ok: boolean | null; error?: string; shape?: string }
 }
 g2.__elminyaweWriteStatus ??= { attempted: false, ok: null }
