@@ -353,6 +353,34 @@ async function readDoc(force = false): Promise<DocCache> {
   return flight
 }
 
+function mergeCounters(a: Counters, b: Counters): Counters {
+  const out: Record<string, unknown> = { ...(a as unknown as Record<string, unknown>) }
+  for (const [k, v] of Object.entries((b || {}) as Record<string, unknown>)) {
+    if (typeof v === 'number') out[k] = Math.max(Number(out[k] || 0), v)
+    else if (v && typeof v === 'object') {
+      const av = (out[k] as Record<string, unknown> | undefined) || {}
+      out[k] = { ...av, ...(v as Record<string, unknown>) }
+    } else out[k] = v
+  }
+  return out as Counters
+}
+
+/** Convergent doc merge: history unions by id (order preserved), counters
+ * take the max, settings union — the network copy can be arbitrarily stale
+ * behind Blob's object CDN, so it is never trusted over newer memory. */
+function mergeDocs(a: RecordsDoc, b: RecordsDoc): RecordsDoc {
+  const map = new Map<string, ConversionRecord>()
+  for (const rec of [...(a.history || []), ...(b.history || [])]) {
+    if (rec?.id && !map.has(rec.id)) map.set(rec.id, rec)
+  }
+  return {
+    v: 1,
+    settings: { ...(a.settings || {}), ...(b.settings || {}) },
+    history: [...map.values()].slice(-HISTORY_CAP),
+    counters: mergeCounters(a.counters || emptyCounters(), b.counters || emptyCounters()),
+  }
+}
+
 async function readDocOnce(): Promise<DocCache> {
   let doc = emptyDoc()
   let networkFailed = false
@@ -364,6 +392,12 @@ async function readDocOnce(): Promise<DocCache> {
     networkFailed = true
     doc = emptyDoc()
   }
+  /* Blob's object CDN caches fixed pathnames up to 30 days and ignores
+   * cache-busting queries (probed 2026-11-29) — a network read can be
+   * arbitrarily stale relative to what this instance just wrote. Merge it
+   * with the newer in-memory state instead of trusting it wholesale. */
+  const cachedDoc = g.__elminyaweRecordsDoc?.doc
+  if (!networkFailed && cachedDoc) doc = mergeDocs(cachedDoc, doc)
   if (networkFailed && (mem.history.length || mem.counters.total || mem.settings.size)) {
     /* Serve the mirror WITHOUT caching it as the durable state — the next
      * successful read replaces it with the durable truth. */
