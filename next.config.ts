@@ -65,10 +65,7 @@ const nextConfig: NextConfig = {
    * Output file tracing only follows static requires — the installer
    * packages resolve binaries dynamically, hence the explicit includes. */
   outputFileTracingIncludes: {
-    '/api/convert': [
-      './node_modules/@ffmpeg-installer/linux-x64/ffmpeg',
-      './node_modules/@ffprobe-installer/linux-x64/ffprobe',
-    ],
+    '/api/convert': ['./node_modules/@ffmpeg-installer/linux-x64/ffmpeg'],
   },
   /* No standalone output — keeps the repo portable: `next start` works
    * locally and Vercel uses its own serverless runtime anyway. */

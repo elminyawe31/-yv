@@ -5,7 +5,3 @@ declare module '@ffmpeg-installer/ffmpeg' {
   export default ffmpeg
 }
 
-declare module '@ffprobe-installer/ffprobe' {
-  const ffprobe: { path: string; version: string; url: string }
-  export default ffprobe
-}

@@ -56,7 +56,7 @@ const g = globalThis as unknown as { __elminyaweFfmpeg?: Promise<boolean> }
  * cannot statically resolve the dynamic requires inside those installers.
  * Instead the binaries are located on disk and shipped through
  * next.config outputFileTracingIncludes. PATH ffmpeg is the fallback. */
-function resolveBundledBinary(scope: 'ffmpeg-installer' | 'ffprobe-installer', bin: string): string | null {
+function resolveBundledBinary(scope: 'ffmpeg-installer', bin: string): string | null {
   const name = process.platform === 'win32' ? `${bin}.exe` : bin
   const plats = process.platform === 'win32' ? ['win32-x64'] : ['linux-x64', 'darwin-x64', 'darwin-arm64']
   const roots = [
@@ -81,9 +81,6 @@ function resolveFfmpegPath(): string {
   return resolveBundledBinary('ffmpeg-installer', 'ffmpeg') ?? resolveFfmpeg()
 }
 
-function resolveFfprobePath(): string {
-  return resolveBundledBinary('ffprobe-installer', 'ffprobe') ?? 'ffprobe'
-}
 /** One-shot probe: is a real ffmpeg binary available on this runtime? */
 export function hasFfmpeg(): Promise<boolean> {
   g.__elminyaweFfmpeg ??= (async () => {
@@ -415,16 +412,20 @@ export interface CompressToFitOptions {
   onProgress?: (stageMessage: string) => void
 }
 
-/** Read the exact duration (seconds) of a media file via ffprobe. */
+/** Read the duration (seconds) of a media file — parsed from
+ * `ffmpeg -i` stderr instead of spawning the 75MB ffprobe binary, so
+ * /api/convert ships ffmpeg ONLY (Function Storage halved). */
 async function probeDuration(file: string): Promise<number> {
   if (!(await hasFfmpeg())) return 0
   try {
-    const { stdout } = await run(
-      resolveFfprobePath(),
-      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file],
+    const { stderr } = await run(
+      resolveFfmpegPath(),
+      ['-hide_banner', '-i', file, '-f', 'null', '-'],
       { timeout: 20_000 },
     )
-    const d = Number(stdout.trim())
+    const m = (stderr || '').match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/)
+    if (!m) return 0
+    const d = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
     return Number.isFinite(d) && d > 0 ? d : 0
   } catch {
     return 0
