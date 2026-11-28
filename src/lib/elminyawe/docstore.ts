@@ -40,15 +40,11 @@ export function blobConfigured(): boolean {
   return !!process.env.BLOB_READ_WRITE_TOKEN
 }
 
-/** Normalized store id (no `store_` prefix) — BLOB_STORE_ID env is
- * AUTHORITATIVE when set: newer Blob store tokens may not embed the raw
- * store id in token segment [3], which makes every REST PUT answer 404
- * (verified live on a store created 2026-11-28). The token rule stays as
- * the fallback for projects that never set the env. */
+/** Normalized store id (no `store_` prefix) — same rule as the SDK. */
 function blobStoreId(): string {
   const token = process.env.BLOB_READ_WRITE_TOKEN || ''
   const fromToken = token.split('_')[3] || ''
-  const raw = (process.env.BLOB_STORE_ID?.trim() || fromToken).trim()
+  const raw = (fromToken || process.env.BLOB_STORE_ID || '').trim()
   return raw.startsWith('store_') ? raw.slice('store_'.length) : raw
 }
 
@@ -107,67 +103,59 @@ async function deleteBlobObject(pathname: string): Promise<void> {
   }
 }
 
-/* ---------------- adaptive PUT (three wire shapes, PRIVATE access) ---------------- */
+/* ---------------- adaptive PUT (wire shapes × access modes) ----------------
+ * Blob stores come in two access modes: PRIVATE (older default) and PUBLIC
+ * (stores created via the REST API on newer accounts, verified 2026-11-28).
+ * The private flag on a public store makes every PUT answer 404, and vice
+ * versa — so the ladder tries each wire shape with both flags and caches
+ * the first winner per instance. */
 
 interface PutShape {
   name: string
   run: (storeId: string, pathname: string, text: string) => Promise<Response>
 }
 
+function apiPut(storeId: string, pathname: string, text: string, access: 'private' | 'public', minimal: boolean): Promise<Response> {
+  const headers: Record<string, string> = {
+    ...authHeaders(storeId),
+    'x-vercel-blob-access': access,
+    'x-content-type': 'application/json',
+  }
+  if (!minimal) {
+    headers['x-add-random-suffix'] = '0'
+    headers['x-allow-overwrite'] = '1'
+  }
+  return fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
+    method: 'PUT',
+    headers,
+    body: text,
+    signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+  })
+}
+
+function storePut(storeId: string, pathname: string, text: string, access: 'private' | 'public'): Promise<Response> {
+  return fetch(`https://${storeId}.public.blob.vercel-storage.com/${pathname}`, {
+    method: 'PUT',
+    headers: {
+      authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
+      'x-vercel-blob-store-id': storeId,
+      'x-vercel-blob-access': access,
+      'x-add-random-suffix': '0',
+      'x-allow-overwrite': '1',
+      'x-content-type': 'application/json',
+    },
+    body: text,
+    signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+  })
+}
+
 const putShapes: PutShape[] = [
-  {
-    /* SDK v1.x server put — option headers included (addRandomSuffix=false,
-     * allowOverwrite=true) so repeat writes to the same pathname are legal. */
-    name: 'api-put',
-    run: (storeId, pathname, text) =>
-      fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
-        method: 'PUT',
-        headers: {
-          ...authHeaders(storeId),
-          'x-vercel-blob-access': 'private',
-          'x-add-random-suffix': '0',
-          'x-allow-overwrite': '1',
-          'x-content-type': 'application/json',
-        },
-        body: text,
-        signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
-      }),
-  },
-  {
-    /* SDK-canonical minimal header set — when the API validates option
-     * headers strictly for read-write token puts. */
-    name: 'api-put-min',
-    run: (storeId, pathname, text) =>
-      fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
-        method: 'PUT',
-        headers: {
-          ...authHeaders(storeId),
-          'x-vercel-blob-access': 'private',
-          'x-content-type': 'application/json',
-        },
-        body: text,
-        signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
-      }),
-  },
-  {
-    /* Direct-store upload — PUT straight to the object URL (the older
-     * protocol some deployments still answer). */
-    name: 'store-put',
-    run: (storeId, pathname, text) =>
-      fetch(`https://${storeId}.public.blob.vercel-storage.com/${pathname}`, {
-        method: 'PUT',
-        headers: {
-          authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
-          'x-vercel-blob-store-id': storeId,
-          'x-vercel-blob-access': 'private',
-          'x-add-random-suffix': '0',
-          'x-allow-overwrite': '1',
-          'x-content-type': 'application/json',
-        },
-        body: text,
-        signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
-      }),
-  },
+  { name: 'api-put-priv', run: (s, p, t) => apiPut(s, p, t, 'private', false) },
+  { name: 'api-put-pub', run: (s, p, t) => apiPut(s, p, t, 'public', false) },
+  { name: 'api-put-min-priv', run: (s, p, t) => apiPut(s, p, t, 'private', true) },
+  { name: 'api-put-min-pub', run: (s, p, t) => apiPut(s, p, t, 'public', true) },
+  { name: 'store-put-priv', run: (s, p, t) => storePut(s, p, t, 'private') },
+  { name: 'store-put-pub', run: (s, p, t) => storePut(s, p, t, 'public') },
 ]
 
 const g2 = globalThis as unknown as {
