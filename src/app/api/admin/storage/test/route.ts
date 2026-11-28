@@ -4,7 +4,7 @@ import path from 'node:path'
 import { NextResponse, type NextRequest } from 'next/server'
 import { adminOnlyResponse, isAdminRequest } from '@/lib/elminyawe/admin'
 import { storageSelfTest, storeModeInfo } from '@/lib/elminyawe/records'
-import { lastWriteUrl } from '@/lib/elminyawe/docstore'
+import { lastWriteUrl, writeVisibilityProbe } from '@/lib/elminyawe/docstore'
 import { probeOnlyFilesObject, uploadOnlyFiles } from '@/lib/elminyawe/onlyfiles'
 
 export const dynamic = 'force-dynamic'
@@ -79,6 +79,7 @@ export async function POST(req: NextRequest) {
     target: 'blob',
     totalMs: Date.now() - startedAt,
     media: { ok: mediaOk, steps: mediaSteps },
+    probe: await writeVisibilityProbe(),
     records: {
       ok: recordsOk,
       mode: self.mode,

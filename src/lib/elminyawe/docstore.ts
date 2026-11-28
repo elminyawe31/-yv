@@ -133,6 +133,58 @@ export function lastReadTrace(): string[] {
   return g2.__elminyaweReadTrace || []
 }
 
+/**
+ * Write-visibility probe (diagnostics): write a UNIQUE-path object (default
+ * random suffix), read back the canonical URL the API returned, and report
+ * every header that hints at caching. Answers three questions separately:
+ * 1) does the REST write land at all? 2) does the canonical URL serve the
+ * fresh bytes? 3) is the object host CDN-caching? */
+export async function writeVisibilityProbe(): Promise<unknown> {
+  const id = blobStoreId()
+  if (!id) return { error: 'no store id' }
+  const token = process.env.BLOB_READ_WRITE_TOKEN || ''
+  const pn = `elminyawe/probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
+  const payload = JSON.stringify({ probe: Date.now(), marker: Math.random().toString(36).slice(2, 10) })
+  const out: Record<string, unknown> = { requestedPathname: pn }
+  try {
+    const put = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pn)}`, {
+      method: 'PUT',
+      headers: { ...authHeaders(id), 'x-content-type': 'application/json' },
+      body: payload,
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+    })
+    const putJson = (await put.json().catch(() => null)) as { url?: string; pathname?: string } | null
+    out.putStatus = put.status
+    out.putResponse = putJson
+    const url = putJson?.url
+    if (url) {
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${token}` },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      })
+      out.readStatus = res.status
+      out.readCache = res.headers.get('x-vercel-cache')
+      out.readCacheControl = res.headers.get('cache-control')
+      out.readAge = res.headers.get('age')
+      const text = await res.text()
+      out.readMatches = text === payload
+      out.readBodyPrefix = text.slice(0, 120)
+    }
+    /* cleanup via the delete API */
+    const del = await fetch(`${BLOB_API}/delete`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-vercel-blob-store-id': id },
+      body: JSON.stringify({ urls: [putJson?.url || `https://${id}.private.blob.vercel-storage.com/${pn}`] }),
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+    })
+    out.deleteStatus = del.status
+  } catch (err) {
+    out.error = String((err as Error)?.message || err).slice(0, 160)
+  }
+  return out
+}
+
 /** Best-effort delete — mirrors the SDK (POST /delete) and NEVER throws. */
 async function deleteBlobObject(pathname: string): Promise<void> {
   try {
