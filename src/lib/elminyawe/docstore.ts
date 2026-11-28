@@ -40,11 +40,15 @@ export function blobConfigured(): boolean {
   return !!process.env.BLOB_READ_WRITE_TOKEN
 }
 
-/** Normalized store id (no `store_` prefix) — same rule as the SDK. */
+/** Normalized store id (no `store_` prefix) — BLOB_STORE_ID env is
+ * AUTHORITATIVE when set: newer Blob store tokens may not embed the raw
+ * store id in token segment [3], which makes every REST PUT answer 404
+ * (verified live on a store created 2026-11-28). The token rule stays as
+ * the fallback for projects that never set the env. */
 function blobStoreId(): string {
   const token = process.env.BLOB_READ_WRITE_TOKEN || ''
   const fromToken = token.split('_')[3] || ''
-  const raw = (fromToken || process.env.BLOB_STORE_ID || '').trim()
+  const raw = (process.env.BLOB_STORE_ID?.trim() || fromToken).trim()
   return raw.startsWith('store_') ? raw.slice('store_'.length) : raw
 }
 
