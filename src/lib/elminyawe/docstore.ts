@@ -90,6 +90,7 @@ export async function readBlobText(pathname: string): Promise<string | null> {
     )
   }
   let lastStatus = 0
+  const trace: string[] = []
   /* ANY candidate failure (403 wrong-host, 404 missing, 5xx blip) just means
    * "try the next candidate" — a private store 403s its public host, and a
    * fresh write can race propagation. The REST API read is the last resort
@@ -101,6 +102,7 @@ export async function readBlobText(pathname: string): Promise<string | null> {
         cache: 'no-store',
         signal: AbortSignal.timeout(READ_TIMEOUT_MS),
       })
+      trace.push(`${new URL(cand.url).host}${cand.auth ? '+auth' : ''} → ${res.status}`)
       if (res.ok) {
         g2.__elminyaweReadHost = new URL(cand.url).host
         g2.__elminyaweReadMode = cand.auth ? 'priv' : 'pub'
@@ -116,11 +118,19 @@ export async function readBlobText(pathname: string): Promise<string | null> {
     cache: 'no-store',
     signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   })
+  trace.push(`rest-api → ${res.status}`)
+  g2.__elminyaweReadTrace = trace
   if (res.ok) return await res.text()
   lastStatus = res.status || lastStatus
   await res.body?.cancel().catch(() => {})
+  g2.__elminyaweReadTrace = trace
   if (lastStatus === 404) return null
   throw new Error(`Blob read HTTP ${lastStatus}`)
+}
+
+/** Candidate trace of the last read (diagnostics). */
+export function lastReadTrace(): string[] {
+  return g2.__elminyaweReadTrace || []
 }
 
 /** Best-effort delete — mirrors the SDK (POST /delete) and NEVER throws. */
@@ -204,6 +214,7 @@ const g2 = globalThis as unknown as {
   __elminyaweReadMode?: 'pub' | 'priv'
   __elminyaweReadHost?: string
   __elminyaweLastWriteUrl?: string
+  __elminyaweReadTrace?: string[]
   __elminyaweWriteStatus?: { attempted: boolean; ok: boolean | null; error?: string; shape?: string }
 }
 g2.__elminyaweWriteStatus ??= { attempted: false, ok: null }

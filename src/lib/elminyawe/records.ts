@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import type { NextRequest } from 'next/server'
 import { db, ensureSchema } from '@/lib/db'
 import { removeMediaFiles } from './media-cleanup'
-import { readDocText, writeDocText, blobConfigured } from './docstore'
+import { readDocText, writeDocText, blobConfigured, lastReadTrace } from './docstore'
 import { BRAND } from './brand'
 
 /* ============================================================================
@@ -1059,11 +1059,17 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
     t0 = Date.now()
     let readValue: string | null = null
     let readErr: unknown = null
+    let readDetail: string | undefined
     try {
       const { doc } = await readDoc(true)
       readValue = doc.settings[SELFTEST_KEY] ?? null
+      if (readValue === null) {
+        const raw = await readDocText().catch((e: unknown) => 'ERR ' + String((e as Error)?.message || e).slice(0, 60))
+        readDetail = typeof raw === 'string' ? `raw=${raw.length}B ${raw.slice(0, 90)} | trace=[${lastReadTrace().join(' ; ')}]` : 'null'
+      }
     } catch (err) {
       readErr = err
+      readDetail = `trace=[${lastReadTrace().join(' ; ')}]`
     }
     steps.push({
       name: 'read',
@@ -1071,6 +1077,7 @@ export async function storageSelfTest(): Promise<StorageSelfTestResult> {
       ms: Date.now() - t0,
       error: readValue !== null ? undefined : String((readErr as Error)?.message || (readErr ?? 'no value read')).slice(0, 200),
       hint: readValue !== null ? undefined : classifyStoreError(readErr),
+      ...(readDetail ? { detail: readDetail } : {}),
     })
 
     /* 3) verify exact roundtrip. */
