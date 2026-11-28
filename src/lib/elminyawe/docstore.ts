@@ -193,6 +193,25 @@ export async function writeVisibilityProbe(): Promise<unknown> {
     const rr = await readUrl(`${base}elminyawe/records.json`)
     out.recordsDoc = { pathname: 'elminyawe/records.json', ...rr }
 
+    /* 5) cache-busting query on the private host — works or query-blind? */
+    const cb1 = await readUrl(`${base}elminyawe/records.json?cb=${Date.now()}-a`)
+    const cb2 = await readUrl(`${base}elminyawe/records.json?cb=${Date.now()}-b`)
+    out.queryBust = { first: cb1, second: cb2, busts: cb1.cache === 'MISS' }
+
+    /* 6) REST API GET for the fixed path (origin?) */
+    const rest = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent('elminyawe/records.json')}`, {
+      headers: { authorization: `Bearer ${token}`, 'x-vercel-blob-store-id': id, 'x-api-version': BLOB_API_VERSION },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    })
+    const restText = await rest.text()
+    out.restGet = {
+      status: rest.status,
+      cache: rest.headers.get('x-vercel-cache'),
+      contentType: rest.headers.get('content-type'),
+      bodyPrefix: restText.slice(0, 140),
+    }
+
     /* cleanup */
     const del = await fetch(`${BLOB_API}/delete`, {
       method: 'POST',
